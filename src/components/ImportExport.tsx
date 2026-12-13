@@ -1,6 +1,9 @@
 import React, { useRef, useState, useEffect } from "react";
 import { importBackup, importBrowserBookmarks } from "./importExportData";
-import { downloadBackup } from "@/recovery/backup";
+import { db } from "../db/client";
+import { browserHtml, previewBrowserImport } from "./browserMigration";
+import { BACKUP_LIMIT_BYTES } from "../durability/snapshot";
+import { downloadFile, downloadBackup } from "@/recovery/backup";
 import { RecoveryCenter } from "@/recovery/RecoveryCenter";
 import { Download, Upload, AlertCircle, CheckCircle, Compass, Copy, Check } from "lucide-react";
 
@@ -28,7 +31,11 @@ function readMcpHistory(): string[] {
 
 function ImportExport() {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const fileMode = useRef<"merge" | "restore">("restore");
   const importInProgress = useRef(false);
+  const [pendingBrowserImport, setPendingBrowserImport] = useState<{
+    tree: chrome.bookmarks.BookmarkTreeNode[]; source: string; summary: string; skipped: string[];
+  } | null>(null);
   const [isImporting, setIsImporting] = useState(false);
   const [importStatus, setImportStatus] = useState({ message: "", type: "" });
   const [mcpUrl, setMcpUrl] = useState("ws://127.0.0.1:3004");
@@ -88,7 +95,7 @@ function ImportExport() {
       localStorage.setItem('mcp-token', newToken);
       setMcpToken(newToken);
       setMcpError("");
-      if (mcpStatus === 'connected') handleDisconnect();
+      handleDisconnect();
     } catch {
       setMcpError("Could not save a new pairing token.");
     }
@@ -108,7 +115,7 @@ function ImportExport() {
 
   const handleBrowserImport = async () => {
     if (importInProgress.current) return;
-    if (typeof chrome === "undefined" || !chrome.bookmarks) {
+    if (typeof chrome === "undefined" || !chrome.runtime?.id) {
       setImportStatus({ message: "Browser bookmarks API not available (requires extension context).", type: "error" });
       return;
     }
@@ -118,6 +125,7 @@ function ImportExport() {
     setImportStatus({ message: "Importing browser bookmarks...", type: "info" });
 
     try {
+      if (!await chrome.permissions.request({ permissions: ["bookmarks"] })) throw new Error("Browser bookmark access was declined.");
       const tree = await new Promise<chrome.bookmarks.BookmarkTreeNode[]>((resolve, reject) => {
         chrome.bookmarks.getTree((nodes) => {
           const error = chrome.runtime.lastError;
@@ -125,12 +133,20 @@ function ImportExport() {
           else resolve(nodes);
         });
       });
-      const { bookmarksAdded, tagsAdded, duplicatesSkipped, unsupportedSkipped } = await importBrowserBookmarks(tree);
-
-      setImportStatus({
-        message: `Browser import complete. Added ${bookmarksAdded} bookmarks and ${tagsAdded} tags. ${duplicatesSkipped} duplicates and ${unsupportedSkipped} unsupported URLs skipped.`,
-        type: "success"
+      const source = await navigator.locks.request("dagger:browser-import-source", () => {
+        const existing = localStorage.getItem("dagger:browser-import-source");
+        if (existing) return existing;
+        const id = crypto.randomUUID();
+        localStorage.setItem("dagger:browser-import-source", id);
+        return id;
       });
+      const preview = await previewBrowserImport(tree, source);
+      const summary = `${preview.bookmarks.length} bookmarks and ${preview.tags.length} folders ready to import.`;
+      setPendingBrowserImport({ tree, source, summary, skipped: [
+        ...preview.previouslyImported.map(label => `Already imported: ${label}`),
+        ...preview.skipped.map(label => `Unsupported URL: ${label}`),
+      ] });
+      setImportStatus({ message: "", type: "" });
     } catch (error) {
       setImportStatus({
         message: `Browser import failed: ${error instanceof Error ? error.message : "Unknown error"}`,
@@ -141,6 +157,19 @@ function ImportExport() {
       setIsImporting(false);
     }
   };
+
+  async function confirmBrowserImport() {
+    if (!pendingBrowserImport || importInProgress.current) return;
+    importInProgress.current = true;
+    setIsImporting(true);
+    try {
+      const { tree, source } = pendingBrowserImport;
+      const result = await importBrowserBookmarks(tree, source);
+      setImportStatus({ type: "success", message: `Added ${result.bookmarksAdded} bookmarks and ${result.tagsAdded} folders. Skipped ${result.duplicatesSkipped} previously imported nodes and ${result.unsupportedSkipped} unsupported links.` });
+      setPendingBrowserImport(null);
+    } catch (error) { setImportStatus({ type: "error", message: String(error) }); }
+    finally { importInProgress.current = false; setIsImporting(false); }
+  }
 
   const handleExport = async () => {
     try {
@@ -165,8 +194,8 @@ function ImportExport() {
     setIsImporting(true);
     setImportStatus({ message: "Importing...", type: "info" });
     try {
-      if (file.size > 50 * 1024 * 1024) throw new Error("Backup file exceeds the 50 MB limit.");
-      const { bookmarksAdded, tagsAdded, duplicatesSkipped, unsupportedSkipped } = await importBackup(await file.text());
+      if (file.size > BACKUP_LIMIT_BYTES) throw new Error("Backup file exceeds the 50 MB limit.");
+      const { bookmarksAdded, tagsAdded, duplicatesSkipped, unsupportedSkipped } = await importBackup(await file.text(), fileMode.current);
       setImportStatus({
         message: `Import complete. Added ${bookmarksAdded} bookmarks and ${tagsAdded} tags. ${duplicatesSkipped} duplicates and ${unsupportedSkipped} unsupported URLs skipped.`,
         type: "success",
@@ -199,7 +228,7 @@ function ImportExport() {
           <div className="flex-1 bg-[#1D1912] border border-[#2A241C] rounded-[10px] p-5 flex flex-col">
             <div className="text-[13.5px] font-semibold text-text-primary mb-2">Browser Import</div>
             <div className="text-[12px] text-[#9C9184] leading-relaxed mb-4 flex-1">
-              Seamlessly import your existing browser bookmarks into Dagger. Your browser folders will automatically be converted into Dagger tags.
+              Preview native bookmarks and folders before importing. Folder membership and order are preserved for HTML export.
             </div>
             <button
               onClick={handleBrowserImport}
@@ -215,34 +244,41 @@ function ImportExport() {
           <div className="flex-1 bg-[#1D1912] border border-[#2A241C] rounded-[10px] p-5 flex flex-col">
             <div className="text-[13.5px] font-semibold text-text-primary mb-2">Export Data</div>
             <div className="text-[12px] text-[#9C9184] leading-relaxed mb-4 flex-1">
-              Download all your bookmarks and tags as a single JSON file. Keep it as a backup or transfer to another device.
+              Full backups preserve bookmarks, tags, and Trash up to 50 MiB. Browser HTML preserves active links and imported folders.
             </div>
             <button
               onClick={handleExport}
               className="bg-[#201B14] border border-[#322B22] text-[#EFE7DA] rounded-[7px] px-3 py-2 text-[12px] font-medium inline-flex items-center gap-2 w-fit hover:border-accent/50 transition-colors"
             >
               <Download size={14} className="text-accent" />
-              Export Data
+              Download full backup
             </button>
+            <button className="soft-btn" onClick={async () => {
+              try {
+                const html = await db.transaction("r", db.bookmarks, db.tags, async () => browserHtml(await db.bookmarks.toArray(), await db.tags.toArray()));
+                downloadFile(new Blob([html], { type: "text/html" }), "dagger-bookmarks.html");
+              } catch (cause) { setImportStatus({ message: String(cause), type: "error" }); }
+            }}>Export browser HTML</button>
           </div>
 
           {/* Import Data Card */}
           <div className="flex-1 bg-[#1D1912] border border-[#2A241C] rounded-[10px] p-5 flex flex-col">
             <div className="text-[13.5px] font-semibold text-text-primary mb-2">Import Data</div>
             <div className="text-[12px] text-[#9C9184] leading-relaxed mb-4 flex-1">
-              Import bookmarks from a previously exported JSON file. Existing tags will be matched by name.
+              Restore all records into an empty library. Merge adds active bookmarks and tags, skipping duplicate URLs and Trash.
             </div>
             <button
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => { fileMode.current = "restore"; fileInputRef.current?.click(); }}
               disabled={isImporting}
               className="bg-[#201B14] border border-[#322B22] text-[#EFE7DA] rounded-[7px] px-3 py-2 text-[12px] font-medium inline-flex items-center gap-2 w-fit hover:border-accent/50 transition-colors"
             >
               <Upload size={14} className="text-accent" />
-              Import from File
+              Restore backup
             </button>
+            <button className="soft-btn" disabled={isImporting} onClick={() => { fileMode.current = "merge"; fileInputRef.current?.click(); }}>Merge bookmarks</button>
             <input
               type="file"
-              accept=".json"
+              accept=".json,.previous"
               ref={fileInputRef}
               onChange={handleImportFileChange}
               className="hidden"
@@ -250,6 +286,15 @@ function ImportExport() {
           </div>
         </div>
 
+        {pendingBrowserImport && <div className="card mt-4 space-y-2 p-4 text-sm" aria-label="Browser import preview">
+          <p>{pendingBrowserImport.summary}</p>
+          {!!pendingBrowserImport.skipped.length && <details>
+            <summary>{pendingBrowserImport.skipped.length} items will be skipped</summary>
+            <pre className="max-h-40 overflow-auto whitespace-pre-wrap">{pendingBrowserImport.skipped.join("\n")}</pre>
+          </details>}
+          <button type="button" className="add-btn" disabled={isImporting} onClick={confirmBrowserImport}>Confirm import</button>
+          <button type="button" className="soft-btn" disabled={isImporting} onClick={() => setPendingBrowserImport(null)}>Cancel</button>
+        </div>}
         {importStatus.message && (
           <div className="mt-4 flex items-center gap-3 bg-[#181510] border border-[#2A241C] rounded-[9px] p-4 text-[12px] shadow-sm w-full">
             {importStatus.type === "success" && <CheckCircle className="h-5 w-5 text-green-400" />}
@@ -283,7 +328,7 @@ function ImportExport() {
           </div>
 
           <div className="text-[12px] text-[#9C9184] leading-[1.6] mt-2 mb-5 max-w-2xl">
-            Connect to a running Dagger MCP proxy so AI assistants like Claude Desktop or Cursor can search and manage your bookmarks using natural language.
+            Connect for automatic disk backups. AI access is disabled by default and requires a separate client credential and access grant on the proxy.
           </div>
 
           <div className="bg-[#181510] border border-[#2A241C] rounded-[9px] p-4.5 px-5 py-4">

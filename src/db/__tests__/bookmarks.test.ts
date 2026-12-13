@@ -37,6 +37,7 @@ describe("bookmarks CRUD", () => {
       tagIds: [],
     });
 
+    await db.tags.add({ id: "tag-1", name: "Work", createdAt: 1 });
     const updates = {
       title: "Updated Example",
       tagIds: ["tag-1"],
@@ -68,4 +69,13 @@ describe("bookmarks CRUD", () => {
     await expect(addBookmark({ url: "javascript:alert(1)", title: "Unsafe", tagIds: [] })).rejects.toThrow();
     expect(await db.bookmarks.count()).toBe(0);
   });
+});
+
+it("rejects stale revisions and missing tag references without overwriting committed fields", async () => {
+  const id = await addBookmark({ url: "https://stale.example", title: "Original", tagIds: [] });
+  const original = (await db.bookmarks.get(id))!;
+  await updateBookmark(id, { description: "New note" }, original.updatedAt);
+  await expect(updateBookmark(id, { title: "Stale title" }, original.updatedAt)).rejects.toThrow("changed");
+  await expect(updateBookmark(id, { tagIds: ["deleted"] })).rejects.toThrow("removed");
+  expect(await db.bookmarks.get(id)).toMatchObject({ title: "Original", description: "New note", tagIds: [] });
 });

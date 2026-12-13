@@ -56,7 +56,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
       setSelectedIndex((prev) => Math.max(prev - 1, 0));
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      if (slicedResults.length > 0 && slicedResults[activeIndex]) {
+      if (query.trim() && !isSearching && slicedResults[activeIndex]) {
         handleOpenUrl(slicedResults[activeIndex].url);
       }
     }

@@ -7,12 +7,14 @@ import { emptyTrash, permanentlyDeleteTrashEntry, restoreTrashEntry } from "../d
 import type { Bookmark, TrashEntry } from "../types/entities";
 import BookmarkForm from "../components/BookmarkForm";
 import Modal from "../components/Modal";
-import { downloadBackup } from "./backup";
+import { downloadBackup, downloadRepairCopy } from "./backup";
 import { repairOrphanTagReferences, runHealthScan, type HealthReport } from "./health";
 import { useBackupReminder } from "./useBackupReminder";
+import { DiskMirrorPanel } from "../durability/DiskMirrorPanel";
 
 function entryLabel(entry: TrashEntry): string {
-  return entry.kind === "bookmark" ? entry.bookmark.title || entry.bookmark.url : entry.tag.name;
+  const label = entry.kind === "bookmark" ? entry.bookmark?.title || entry.bookmark?.url : entry.tag?.name;
+  return typeof label === "string" ? label : entry.id;
 }
 
 export function RecoveryCenter() {
@@ -27,7 +29,7 @@ export function RecoveryCenter() {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
-  const act = async (operation: () => Promise<void>, success: string, rescan = false) => {
+  const act = async (operation: () => Promise<unknown>, success: string, rescan = false) => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
@@ -71,21 +73,28 @@ export function RecoveryCenter() {
         <p className="mt-1 text-[12px] text-text-secondary">Restore deleted items, check local data, and keep an external backup.</p>
       </div>
 
+      <DiskMirrorPanel />
+
       <div className="card p-4 space-y-3">
         <div className="flex items-start justify-between gap-3">
           <div>
             <h3 className="text-[13px] font-semibold text-text-primary">Backup</h3>
-            <p className="mt-1 text-[11.5px] text-text-secondary">{reminder.lastExportRequestedAt === null ? "No export requested yet." : `Last export requested ${new Date(reminder.lastExportRequestedAt).toLocaleString()}.`} Downloads include current bookmarks and tags; check that your file was saved.</p>
+            <p className="mt-1 text-[11.5px] text-text-secondary">{reminder.lastExportRequestedAt === null ? "No export requested yet." : `Last export requested ${new Date(reminder.lastExportRequestedAt).toLocaleString()}.`} Full backups include bookmarks, tags, and Trash. Check that your file was saved.</p>
           </div>
           <button type="button" disabled={busy} onClick={() => void act(downloadBackup, "Backup download requested. Check your Downloads folder.")} className="add-btn shrink-0 !text-[11px] !px-2.5 !py-1.5"><Download size={13} /> Export</button>
         </div>
+        <details className="text-[12px] text-text-secondary">
+          <summary>Export original records for repair</summary>
+          <p>Use this if validation or the backup size limit blocks a full backup. This file contains the original records for offline repair.</p>
+          <button type="button" className="soft-btn" disabled={busy} onClick={() => void act(downloadRepairCopy, "Original records download requested.")}>Download original records</button>
+        </details>
       </div>
 
       <div className="card p-4 space-y-3">
         <div className="flex items-center justify-between gap-3">
           <div>
             <h3 className="text-[13px] font-semibold text-text-primary">Trash <span className="text-text-secondary font-normal">({trash?.length ?? 0})</span></h3>
-            <p className="mt-1 text-[11.5px] text-text-secondary">Deleted items stay here until you permanently remove them. Trash is local and is not part of backup exports.</p>
+            <p className="mt-1 text-[11.5px] text-text-secondary">Deleted items stay here until you permanently remove them. Full backups include Trash.</p>
           </div>
           {(trash?.length ?? 0) > 0 && <button type="button" disabled={busy} onClick={clearTrash} className="text-[11px] text-red-400 hover:text-red-300">Empty Trash</button>}
         </div>
@@ -95,7 +104,7 @@ export function RecoveryCenter() {
               <div key={entry.id} className="flex items-center gap-2 border-t border-border pt-2 text-[11.5px]">
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-text-primary">{entry.kind === "tag" ? "Tag: " : ""}{entryLabel(entry)}</span>
-                  {entry.kind === "bookmark" && <span className="block truncate text-text-secondary" title={entry.bookmark.url}>{entry.bookmark.url}</span>}
+                  {entry.kind === "bookmark" && typeof entry.bookmark?.url === "string" && <span className="block truncate text-text-secondary" title={entry.bookmark.url}>{entry.bookmark.url}</span>}
                 </span>
                 <span className="hidden sm:inline text-text-secondary">{new Date(entry.deletedAt).toLocaleDateString()}</span>
                 <button type="button" disabled={busy} onClick={() => void restore(entry)} className="flex items-center gap-1 text-accent-text hover:text-text-primary"><RotateCcw size={12} /> Restore</button>
@@ -125,7 +134,7 @@ export function RecoveryCenter() {
               <span>Malformed bookmarks: <strong className="text-text-primary">{report.malformedBookmarks.length}</strong></span>
               <span>Malformed tags: <strong className="text-text-primary">{report.malformedTags.length}</strong></span>
             </div>
-            {report.duplicateBookmarks.length === 0 && report.unsafeBookmarks.length === 0 && report.orphanTagReferences.length === 0 && report.duplicateTags.length === 0 && report.malformedBookmarks.length === 0 && report.malformedTags.length === 0 && <p className="text-green-400">No issues found.</p>}
+            {report.duplicateBookmarks.length === 0 && report.unsafeBookmarks.length === 0 && report.orphanTagReferences.length === 0 && report.duplicateTags.length === 0 && report.malformedBookmarks.length === 0 && report.malformedTags.length === 0 && report.malformedTrash.length === 0 && <p className="text-green-400">No issues found.</p>}
             {report.duplicateBookmarks.slice(0, issueVisibleCount).map((group) => (
               <div key={group[0].id} className="border-t border-border pt-2">
                 <div className="font-medium text-text-primary truncate">{group[0].url} · {group.length} copies</div>
@@ -136,7 +145,7 @@ export function RecoveryCenter() {
             {report.malformedBookmarks.slice(0, issueVisibleCount).map((bookmark) => <div key={`malformed-${bookmark.id}`} className="flex items-center gap-2 border-t border-border pt-2"><AlertTriangle size={13} className="text-red-400" /><span className="min-w-0 flex-1 truncate">Malformed bookmark: {bookmark.title || bookmark.url || bookmark.id}</span><button type="button" onClick={() => setEditing(bookmark)} className="text-accent-text">Edit</button><button type="button" onClick={() => moveProblemBookmark(bookmark)} className="text-red-400">Move to Trash</button></div>)}
             {report.orphanTagReferences.length > 0 && <div className="border-t border-border pt-2"><p>{report.orphanTagReferences.length} bookmarks reference tags that do not exist in the library or Trash.</p><button type="button" disabled={busy} onClick={repairOrphans} className="mt-1 text-accent-text">Remove orphan links</button></div>}
             {report.duplicateTags.length > 0 && <p className="border-t border-border pt-2">Duplicate tag names need manual review in the Tags view.</p>}
-            {(report.malformedBookmarks.length > 0 || report.malformedTags.length > 0) && <p className="border-t border-border pt-2">Malformed records need manual review. Export a copy before changing them; the JSON may need repair before it can be imported.</p>}
+            {(report.malformedBookmarks.length > 0 || report.malformedTags.length > 0 || report.malformedTrash.length > 0) && <p className="border-t border-border pt-2">Malformed records need manual review. Download the original records before making repairs.</p>}
             {(report.duplicateBookmarks.length > issueVisibleCount || report.unsafeBookmarks.length > issueVisibleCount || report.malformedBookmarks.length > issueVisibleCount) && <button type="button" onClick={() => setIssueVisibleCount((count) => count + 10)} className="text-accent-text">Show more issues</button>}
           </div>
         )}

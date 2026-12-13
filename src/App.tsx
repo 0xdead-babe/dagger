@@ -13,33 +13,20 @@ import AnalyticsDashboard from "@/components/analytics/AnalyticsDashboard";
 import { BackupNudge } from "@/recovery/BackupNudge";
 
 function App() {
-  const searchParams = new URLSearchParams(window.location.search);
-  const actionParam = searchParams.get("action");
-  const isCommandPaletteOverlay = actionParam === "command-palette-overlay";
-  const isAddOverlay = actionParam === "add-overlay";
-  const isOverlayMode = isCommandPaletteOverlay || isAddOverlay;
-
-  useEffect(() => {
-    if (isOverlayMode) {
-      document.body.classList.remove("bg-background");
-      document.body.style.backgroundColor = "transparent";
-    }
-  }, [isOverlayMode]);
-
   const [activeView, setActiveView] = useState(AppView.RESOURCES);
   const [searchTerm, setSearchTerm] = useState("");
   const [filterRead, setFilterRead] = useState<boolean | undefined>(undefined);
   const [filterTagIds, setFilterTagIds] = useState<string[]>([]);
   const [isBookmarkModalOpen, setBookmarkModalOpen] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-    return params.get("action") === "add" || params.get("action") === "add-overlay";
+    return params.get("action") === "add";
   });
   const [isTagFilterModalOpen, setTagFilterModalOpen] = useState(false);
   const [isShortcutsModalOpen, setShortcutsModalOpen] = useState(false);
   const [isTagCreateModalOpen, setTagCreateModalOpen] = useState(false);
   const [isCommandPaletteOpen, setCommandPaletteOpen] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-    return params.get("action") === "command-palette" || params.get("action") === "command-palette-overlay";
+    return params.get("action") === "command-palette";
   });
   const [sortBy, setSortBy] = useState<SortOption>("newest");
   const [isSortOpen, setSortOpen] = useState(false);
@@ -54,7 +41,7 @@ function App() {
   const [prefillData, setPrefillData] = useState<{ url: string; title: string } | undefined>(() => {
     const params = new URLSearchParams(window.location.search);
     const action = params.get("action");
-    if (action === "add" || action === "add-overlay") {
+    if (action === "add") {
       return {
         url: params.get("url") || "",
         title: params.get("title") || "",
@@ -104,33 +91,7 @@ function App() {
   const closeAddModal = () => {
     setBookmarkModalOpen(false);
     setPrefillData(undefined);
-    if (isAddOverlay) window.parent.postMessage({ type: 'CLOSE_COMMAND_PALETTE' }, '*');
   };
-
-  if (isOverlayMode) {
-    if (isCommandPaletteOverlay) {
-      return (
-        <CommandPalette
-          isOpen={isCommandPaletteOpen}
-          onClose={() => {
-            setCommandPaletteOpen(false);
-            window.parent.postMessage({ type: 'CLOSE_COMMAND_PALETTE' }, '*');
-          }}
-        />
-      );
-    }
-    if (isAddOverlay) {
-      return (
-        <Modal
-          isOpen={isBookmarkModalOpen}
-          onClose={closeAddModal}
-          title="Add New Bookmark"
-        >
-          <BookmarkForm initialResource={prefillData} onSave={closeAddModal} onCancel={closeAddModal} />
-        </Modal>
-      );
-    }
-  }
 
   const handleApplyTagFilter = (selectedTagIds: string[]) => {
     setFilterTagIds(selectedTagIds);

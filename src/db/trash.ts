@@ -1,18 +1,20 @@
-import { db } from "./client";
+import { db, libraryWrite } from "./client";
 import type { Bookmark, TrashEntry } from "../types/entities";
 import { isSafeBookmarkUrl } from "../utils/url";
 
-export async function moveBookmarkToTrash(id: string): Promise<void> {
-  await db.transaction("rw", db.bookmarks, db.trash, async () => {
+export async function moveBookmarkToTrash(id: string): Promise<string> {
+  return libraryWrite(async () => {
     const bookmark = await db.bookmarks.get(id);
     if (!bookmark) throw new Error("Bookmark not found.");
-    await db.trash.add({ id: crypto.randomUUID(), kind: "bookmark", deletedAt: Date.now(), bookmark });
+    const trashId = crypto.randomUUID();
+    await db.trash.add({ id: trashId, kind: "bookmark", deletedAt: Date.now(), bookmark });
     await db.bookmarks.delete(id);
+    return trashId;
   });
 }
 
 export async function moveTagToTrash(id: string): Promise<void> {
-  await db.transaction("rw", db.bookmarks, db.tags, db.trash, async () => {
+  await libraryWrite(async () => {
     const tag = await db.tags.get(id);
     if (!tag) throw new Error("Tag not found.");
     const affected = await db.bookmarks.where("tagIds").equals(id).toArray();
@@ -22,14 +24,14 @@ export async function moveTagToTrash(id: string): Promise<void> {
       tag, affectedBookmarkIds: affected.map((bookmark) => bookmark.id),
     });
     await db.bookmarks.bulkPut(affected.map((bookmark) => ({
-      ...bookmark, tagIds: (Array.isArray(bookmark.tagIds) ? bookmark.tagIds : []).filter((tagId) => tagId !== id), updatedAt: now,
+      ...bookmark, tagIds: (Array.isArray(bookmark.tagIds) ? bookmark.tagIds : []).filter((tagId) => tagId !== id), updatedAt: Math.max(now, bookmark.updatedAt + 1),
     })));
     await db.tags.delete(id);
   });
 }
 
 export async function restoreTrashEntry(id: string): Promise<void> {
-  await db.transaction("rw", db.bookmarks, db.tags, db.trash, async () => {
+  await libraryWrite(async () => {
     const entry = await db.trash.get(id);
     if (!entry) throw new Error("Trash item not found.");
 
@@ -59,7 +61,7 @@ export async function restoreTrashEntry(id: string): Promise<void> {
       }
     } else {
       const activeTags = await db.tags.toArray();
-      const existing = activeTags.find((tag) => tag.name.toLocaleLowerCase() === entry.tag.name.toLocaleLowerCase());
+      const existing = activeTags.find((tag) => !tag.browserFolder && !entry.tag.browserFolder && tag.name.toLocaleLowerCase() === entry.tag.name.toLocaleLowerCase());
       const restoredTagId = existing?.id ?? (activeTags.some((tag) => tag.id === entry.tag.id) ? crypto.randomUUID() : entry.tag.id);
       if (!existing) await db.tags.add({ ...entry.tag, id: restoredTagId });
       const affectedIds = new Set(entry.affectedBookmarkIds);
@@ -74,7 +76,7 @@ export async function restoreTrashEntry(id: string): Promise<void> {
         const currentTagIds = Array.isArray(bookmark.tagIds) ? bookmark.tagIds : [];
         const tagIds = remap(currentTagIds, bookmark.id);
         if (!Array.isArray(bookmark.tagIds) || tagIds.length !== currentTagIds.length || tagIds.some((tagId, index) => tagId !== currentTagIds[index])) {
-          updated.push({ ...bookmark, tagIds, updatedAt: Date.now() });
+          updated.push({ ...bookmark, tagIds, updatedAt: Math.max(Date.now(), bookmark.updatedAt + 1) });
         }
       }
       await db.bookmarks.bulkPut(updated);
@@ -95,7 +97,7 @@ export async function restoreTrashEntry(id: string): Promise<void> {
 }
 
 export async function permanentlyDeleteTrashEntry(id: string): Promise<void> {
-  await db.transaction("rw", db.bookmarks, db.tags, db.trash, async () => {
+  await libraryWrite(async () => {
     const entry = await db.trash.get(id);
     if (!entry) throw new Error("Trash item not found.");
     if (entry.kind === "tag" && !(await db.tags.get(entry.tag.id))) {
@@ -106,7 +108,7 @@ export async function permanentlyDeleteTrashEntry(id: string): Promise<void> {
 }
 
 export async function emptyTrash(): Promise<void> {
-  await db.transaction("rw", db.bookmarks, db.tags, db.trash, async () => {
+  await libraryWrite(async () => {
     const [entries, tags] = await Promise.all([db.trash.toArray(), db.tags.toArray()]);
     const activeIds = new Set(tags.map((tag) => tag.id));
     const removedTagIds = new Set(entries.filter((entry): entry is Extract<TrashEntry, { kind: "tag" }> => entry.kind === "tag")
@@ -122,7 +124,10 @@ async function removeTagReferences(tagIds: Set<string>): Promise<void> {
   const changed = bookmarks.flatMap((bookmark) => {
     const current = Array.isArray(bookmark.tagIds) ? bookmark.tagIds : [];
     const kept = current.filter((tagId) => !tagIds.has(tagId));
-    return Array.isArray(bookmark.tagIds) && kept.length === current.length ? [] : [{ ...bookmark, tagIds: kept, updatedAt: Date.now() }];
+    return Array.isArray(bookmark.tagIds) && kept.length === current.length ? [] : [{ ...bookmark, tagIds: kept, updatedAt: Math.max(Date.now(), bookmark.updatedAt + 1) }];
   });
   await db.bookmarks.bulkPut(changed);
+  await db.trash.where("kind").equals("bookmark").modify(entry => {
+    if (entry.kind === "bookmark") entry.bookmark.tagIds = entry.bookmark.tagIds.filter(id => !tagIds.has(id));
+  });
 }

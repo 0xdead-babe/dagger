@@ -1,9 +1,11 @@
-import { db } from "../db/client";
+import { captureWindow } from "./capture";
+import { db, libraryMutation, libraryWrite } from "../db/client";
 import Dexie from "dexie";
 import { addBookmark, updateBookmark, deleteBookmark } from "../db/bookmarks";
 import { addTag } from "../db/tags";
 import { restoreTrashEntry } from "../db/trash";
 import type { Bookmark } from "../types/entities";
+import { MirrorController } from "../durability/mirror";
 
 async function updateBadgeCount() {
   try {
@@ -34,142 +36,76 @@ function scheduleBadgeUpdate() {
   }, 100);
 }
 
-Dexie.on.storagemutated.subscribe(scheduleBadgeUpdate);
-
-chrome.commands.onCommand.addListener(async (command) => {
-  if (command === "add-current-page") {
-    chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
-      const activeTab = tabs[0];
-      const tabId = activeTab?.id;
-      if (!activeTab || !activeTab.url || !tabId) return;
-
-      const openFallback = () => {
-        const popupUrl = chrome.runtime.getURL('index.html') +
-          `?action=add&url=${encodeURIComponent(activeTab.url!)}&title=${encodeURIComponent(activeTab.title || '')}`;
-        chrome.windows.create({
-          url: popupUrl,
-          type: 'popup',
-          width: 520,
-          height: 650,
-          focused: true,
-        });
-      };
-
-      chrome.tabs.sendMessage(tabId, {
-        type: 'OPEN_ADD_BOOKMARK',
-        url: activeTab.url,
-        title: activeTab.title
-      }).catch(() => {
-        chrome.scripting.executeScript({
-          target: { tabId },
-          files: ['content.js']
-        }).then(() => {
-          return chrome.tabs.sendMessage(tabId, {
-            type: 'OPEN_ADD_BOOKMARK',
-            url: activeTab.url,
-            title: activeTab.title
-          });
-        }).catch((err) => {
-          console.warn("Could not inject overlay, falling back to popup window:", err);
-          openFallback();
-        });
-      });
-    });
-  } else if (command === "open-command-palette") {
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      const tabId = tabs[0]?.id;
-      if (!tabId) return;
-
-      const openFallback = () => {
-        const popupUrl = chrome.runtime.getURL('index.html') + `?action=command-palette`;
-        chrome.windows.create({
-          url: popupUrl,
-          type: 'popup',
-          width: 520,
-          height: 650,
-          focused: true,
-        });
-      };
-
-      chrome.tabs.sendMessage(tabId, { type: 'TOGGLE_COMMAND_PALETTE' }).catch(() => {
-        // Ping failed, meaning content script isn't loaded on this tab yet (e.g., an old tab).
-        // Try injecting it dynamically.
-        chrome.scripting.executeScript({
-          target: { tabId },
-          files: ['content.js']
-        }).then(() => {
-          // Injection succeeded, send the toggle command again
-          return chrome.tabs.sendMessage(tabId, { type: 'TOGGLE_COMMAND_PALETTE' });
-        }).catch((err) => {
-          // Injection failed (e.g. on restricted chrome:// urls), fallback to popup
-          console.warn("Could not inject overlay, falling back to popup window:", err);
-          openFallback();
-        });
-      });
-    });
-  } else if (command === "add-all-tabs") {
-    chrome.tabs.query({ currentWindow: true }, async (tabs) => {
-      let savedCount = 0;
-      for (const tab of tabs) {
-        // Exclude extension pages, internal pages, and ensure valid HTTP/HTTPS URLs
-        if (
-          tab.url && 
-          (tab.url.startsWith('http://') || tab.url.startsWith('https://')) &&
-          !tab.url.includes(chrome.runtime.id)
-        ) {
-          try {
-            await addBookmark({
-              url: tab.url,
-              title: tab.title || tab.url,
-              tagIds: [],
-              read: false,
-            });
-            savedCount++;
-          } catch (err) {
-            console.error("Failed to bulk save tab:", tab.url, err);
-          }
-        }
-      }
-      
-      if (savedCount > 0) {
-        chrome.notifications.create({
-          type: 'basic',
-          iconUrl: '/icons/icon-128.png',
-          title: 'Dagger',
-          message: `Successfully saved ${savedCount} open tabs!`
-        });
-      } else {
-        chrome.notifications.create({
-          type: 'basic',
-          iconUrl: '/icons/icon-128.png',
-          title: 'Dagger',
-          message: `No valid web pages found to save.`
-        });
-      }
-    });
+Dexie.on.storagemutated.subscribe(parts => {
+  if (!libraryMutation(parts)) return;
+  scheduleBadgeUpdate();
+  if (chrome.storage?.local) {
+    void mirrorController.onMutation().catch((error) => console.error("Could not mark disk mirror dirty:", error));
   }
 });
 
+chrome.commands.onCommand.addListener(async (command) => {
+  if (command === "add-all-tabs") {
+    try { await captureWindow(); }
+    catch (error) {
+      await chrome.notifications.create({ type: "basic", iconUrl: "/icons/icon-128.png", title: "Dagger capture failed", message: String(error) });
+    }
+    return;
+  }
+  const params = new URLSearchParams();
+  if (command === "add-current-page") {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.url) return;
+    params.set("action", "add");
+    params.set("url", tab.url);
+    params.set("title", tab.title || "");
+  } else if (command === "open-command-palette") {
+    params.set("action", "command-palette");
+  } else return;
+  await chrome.windows.create({ url: chrome.runtime.getURL("index.html") + "?" + params.toString(),
+    type: "popup", width: 520, height: 650, focused: true });
+});
+
+async function readTitlePrefix(response: Response) {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const decoder = new TextDecoder();
+  let remaining = 128 * 1024;
+  let html = "";
+  try {
+    while (remaining > 0) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value.subarray(0, remaining);
+      html += decoder.decode(chunk, { stream: true });
+      remaining -= chunk.byteLength;
+      if (/<\/title>/i.test(html)) break;
+    }
+    return html + decoder.decode();
+  } finally { await reader.cancel(); }
+}
+
 // Message listener for title fetching and other background tasks
 chrome.runtime.onMessage.addListener((request: { type: string; payload?: unknown }, sender: chrome.runtime.MessageSender, sendResponse: (response?: unknown) => void) => {
-  if (!request || typeof request !== 'object') return;
+  if (!request || typeof request !== 'object' || typeof request.type !== 'string') return;
   if (request.type === 'BADGE_REFRESH') {
     if (sender.id === chrome.runtime.id) scheduleBadgeUpdate();
     return;
   }
   if (request.type === "FETCH_TITLE") {
+    if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL(""))) return;
     const url = (request.payload as { url?: unknown } | undefined)?.url;
     if (typeof url !== 'string' || !isWebUrl(url)) {
       sendResponse({ title: null, error: 'Invalid URL' });
       return;
     }
 
-    fetch(url, { signal: AbortSignal.timeout(5000) })
+    fetch(url, { signal: AbortSignal.timeout(5000), credentials: "omit", referrerPolicy: "no-referrer" })
       .then((res) => {
         if (!res.ok) {
           throw new Error(`HTTP error! status: ${res.status}`);
         }
-        return res.text();
+        return readTitlePrefix(res);
       })
       .then((html) => {
         // Use a regex to extract the <title> tag's inner text
@@ -188,7 +124,7 @@ chrome.runtime.onMessage.addListener((request: { type: string; payload?: unknown
     // Return true to indicate we wish to send a response asynchronously
     return true;
   }
-  if (request.type === "MCP_CONNECT" || request.type === "MCP_DISCONNECT" || request.type === "MCP_STATUS") {
+  if (request.type === "MCP_CONNECT" || request.type === "MCP_DISCONNECT" || request.type === "MCP_STATUS" || request.type.startsWith("MIRROR_")) {
     if (sender.id !== chrome.runtime.id || !sender.url?.startsWith(chrome.runtime.getURL(''))) {
       sendResponse({ success: false, error: 'Extension page required' });
       return;
@@ -202,6 +138,8 @@ chrome.runtime.onMessage.addListener((request: { type: string; payload?: unknown
   if (request.type === "MCP_DISCONNECT") {
     connectionError = '';
     killConnection();
+    mirrorController.setConfigured(false);
+    if (chrome.storage?.local) void chrome.storage.local.remove(PROXY_CONFIG_KEY);
     sendResponse({ success: true });
     return;
   }
@@ -209,13 +147,82 @@ chrome.runtime.onMessage.addListener((request: { type: string; payload?: unknown
     sendResponse({ state: connectionState, error: connectionError, url: mcpUrl });
     return;
   }
+  if (request.type === "MIRROR_DIRTY") {
+    void mirrorController.onMutation().then(() => sendResponse({ success: true }))
+      .catch((error) => sendResponse({ success: false, error: error instanceof Error ? error.message : "Could not mark mirror dirty." }));
+    return true;
+  }
+  if (request.type === "MIRROR_STATUS") {
+    void mirrorController.schedule();
+    sendResponse(mirrorController.getView());
+    return;
+  }
+  if (request.type === "MIRROR_FLUSH") {
+    void mirrorController.schedule().then(() => {
+      const view = mirrorController.getView();
+      const verified = view.state === 'healthy' || view.state === 'empty';
+      sendResponse(verified ? { success: true, result: view } : { success: false, error: view.error || 'Disk verification is incomplete.' });
+    })
+      .catch((error) => sendResponse({ success: false, error: error instanceof Error ? error.message : "Mirror check failed." }));
+    return true;
+  }
+  if (request.type === "MIRROR_CONFIGURE" || request.type === "MIRROR_USE_BROWSER" || request.type === "MIRROR_USE_DISK" || request.type === "MIRROR_RECOVER_PREVIOUS") {
+    const payload = request.payload as { path?: unknown; intervalMinutes?: unknown } | undefined;
+    const operation = request.type === "MIRROR_CONFIGURE"
+      ? mirrorController.configure(payload?.path as string, payload?.intervalMinutes as number)
+      : request.type === "MIRROR_USE_BROWSER"
+        ? mirrorController.resolveWithBrowser()
+        : request.type === "MIRROR_USE_DISK"
+          ? mirrorController.resolveWithDisk()
+          : mirrorController.recoverPrevious();
+    void operation.then((result) => sendResponse({ success: true, result }))
+      .catch((error) => sendResponse({ success: false, error: error instanceof Error ? error.message : "Mirror action failed." }));
+    return true;
+  }
 });
 
 let ws: WebSocket | null = null;
+const PROXY_CONFIG_KEY = 'dagger:proxy-config';
 let mcpUrl = '';
 let connectionState: 'connecting' | 'connected' | 'disconnected' = 'disconnected';
 let connectionError = '';
 let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectToken = '';
+let toolAccess: 'off' | 'read' | 'write' = 'off';
+const mirrorPending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void; timeout: ReturnType<typeof setTimeout> }>();
+
+function sendMirrorRequest(action: string, fields: Record<string, unknown> = {}): Promise<unknown> {
+  const socket = ws;
+  if (!socket || connectionState !== 'connected' || socket.readyState !== WebSocket.OPEN) {
+    return Promise.reject(new Error('Dagger proxy is disconnected.'));
+  }
+  const id = crypto.randomUUID();
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      mirrorPending.delete(id);
+      reject(new Error('Disk mirror request timed out.'));
+    }, 30_000);
+    mirrorPending.set(id, { resolve, reject, timeout });
+    try { socket.send(JSON.stringify({ type: 'mirror_request', id, action, ...fields })); }
+    catch (error) {
+      clearTimeout(timeout);
+      mirrorPending.delete(id);
+      reject(error);
+    }
+  });
+}
+
+const mirrorController = new MirrorController(sendMirrorRequest, (view) => {
+  chrome.runtime.sendMessage({ type: 'MIRROR_STATE_CHANGED', payload: view }).catch(() => {});
+});
+
+function rejectMirrorPending(reason: string): void {
+  for (const [id, pending] of mirrorPending) {
+    clearTimeout(pending.timeout);
+    pending.reject(new Error(reason));
+    mirrorPending.delete(id);
+  }
+}
 
 function isWebUrl(value: string): boolean {
   try {
@@ -237,7 +244,9 @@ function killConnection() {
     ws.close();
     ws = null;
   }
+  rejectMirrorPending('Dagger proxy disconnected.');
   connectionState = 'disconnected';
+  mirrorController.onDisconnected(connectionError || 'Proxy disconnected.');
   publishMcpState();
 }
 
@@ -264,6 +273,7 @@ function connectWebSocket(url: unknown, token: unknown): boolean {
     return false;
   }
   mcpUrl = url;
+  reconnectToken = token;
   connectionState = 'connecting';
   connectionError = '';
   publishMcpState();
@@ -300,7 +310,17 @@ function connectWebSocket(url: unknown, token: unknown): boolean {
           if (handshakeTimer) clearTimeout(handshakeTimer);
           handshakeTimer = null;
           connectionState = 'connected';
+          toolAccess = data.access === 'read' || data.access === 'write' ? data.access : 'off';
+          mirrorController.setConfigured(true);
           publishMcpState();
+          mirrorController.onConnected();
+          if (chrome.storage?.local) {
+            void chrome.storage.local.set({ [PROXY_CONFIG_KEY]: { url: mcpUrl, token: reconnectToken } })
+              .catch((error) => {
+                connectionError = `Could not save proxy connection: ${error instanceof Error ? error.message : String(error)}`;
+                publishMcpState();
+              });
+          }
           console.log("[MCP Bridge] Handshake successful");
           return;
         }
@@ -311,10 +331,25 @@ function connectWebSocket(url: unknown, token: unknown): boolean {
           socket.send(JSON.stringify({ type: 'heartbeat_ack' }));
           return;
         }
+        if (data.type === 'mirror_check') {
+          void mirrorController.schedule();
+          return;
+        }
+        if (data.type === 'mirror_response' && typeof data.id === 'string') {
+          const pending = mirrorPending.get(data.id);
+          if (pending) {
+            clearTimeout(pending.timeout);
+            mirrorPending.delete(data.id);
+            if (typeof data.error === 'string') pending.reject(new Error(data.error));
+            else pending.resolve(data.payload);
+          }
+          return;
+        }
 
         if (data.type === 'request' && typeof data.id === 'string' && typeof data.tool === 'string' && data.args && typeof data.args === 'object' && !Array.isArray(data.args)) {
           const { id, tool, args } = data;
           try {
+            if (toolAccess === 'off' || (toolAccess === 'read' && !['search_bookmarks', 'list_bookmarks', 'list_tags', 'list_trash'].includes(tool))) throw new Error('AI tool access is disabled for this connection.');
             const payload = await executeMcpTool(tool, args);
             if (ws === socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'response', id, payload }));
           } catch (e) {
@@ -334,6 +369,8 @@ function connectWebSocket(url: unknown, token: unknown): boolean {
         console.log("[MCP Bridge] Disconnected from proxy server");
         connectionState = 'disconnected';
         connectionError = connectionError || 'Connection closed by server';
+        rejectMirrorPending(connectionError);
+        mirrorController.onDisconnected(connectionError);
         publishMcpState();
         ws = null;
       }
@@ -351,6 +388,34 @@ function connectWebSocket(url: unknown, token: unknown): boolean {
   }
   return true;
 }
+
+function reconnectFromStorage(): void {
+  if (!chrome.storage?.local) return;
+  void chrome.storage.local.get(PROXY_CONFIG_KEY).then((stored) => {
+    const config = stored[PROXY_CONFIG_KEY] as { url?: unknown; token?: unknown } | undefined;
+    mirrorController.setConfigured(Boolean(config?.url && config?.token));
+    if (config?.url && config?.token && connectionState === 'disconnected') connectWebSocket(config.url, config.token);
+  }).catch((error) => console.error('Could not load proxy connection:', error));
+}
+
+if (chrome.storage?.local) {
+  if (chrome.storage.local.setAccessLevel) {
+    void chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).catch(() => {});
+  }
+  reconnectFromStorage();
+}
+
+if (chrome.alarms) {
+  void chrome.alarms.create('dagger-proxy-reconnect', { periodInMinutes: 1 });
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name !== 'dagger-proxy-reconnect' || connectionState !== 'disconnected') return;
+    reconnectFromStorage();
+  });
+}
+chrome.runtime.onStartup?.addListener(() => {
+  reconnectFromStorage();
+  if (chrome.alarms) void chrome.alarms.create('dagger-proxy-reconnect', { periodInMinutes: 1 });
+});
 
 const getBookmarksWithResolvedTags = async (bookmarks: Bookmark[]) => {
   if (bookmarks.length === 0) return [];
@@ -444,7 +509,7 @@ export async function executeMcpTool(toolName: string, args: Record<string, unkn
   if (toolName === 'add_bookmark') {
     const { url, title, description, tagNames, read = false } = args as { url: string, title?: string, description?: string, tagNames?: string[], read?: boolean };
     if (!isWebUrl(url)) throw new Error('Bookmark URL must use HTTP or HTTPS');
-    const bookmarkId = await db.transaction('rw', db.bookmarks, db.tags, async () => {
+    const bookmarkId = await libraryWrite(async () => {
       const resolvedTagIds = await resolveTagIds(tagNames ?? []);
       return addBookmark({
         url,
@@ -462,8 +527,8 @@ export async function executeMcpTool(toolName: string, args: Record<string, unkn
     const { id } = args as { id: string };
     const existing = await db.bookmarks.get(id);
     if (!existing) throw new Error(`Bookmark with id '${id}' not found`);
-    await deleteBookmark(id);
-    return { success: true, deletedId: id, trashedId: id };
+    const trashedId = await deleteBookmark(id);
+    return { success: true, deletedId: id, trashedId };
   }
 
   if (toolName === 'list_trash') {
@@ -478,7 +543,7 @@ export async function executeMcpTool(toolName: string, args: Record<string, unkn
   }
 
   if (toolName === 'update_bookmark') {
-    const { id, title, description, url, read, pinned, tagNames } = args as { id: string, title?: string, description?: string, url?: string, read?: boolean, pinned?: boolean, tagNames?: string[] };
+    const { id, title, description, url, read, pinned, tagNames, expectedUpdatedAt } = args as { id: string, expectedUpdatedAt?: number, title?: string, description?: string, url?: string, read?: boolean, pinned?: boolean, tagNames?: string[] };
     const existing = await db.bookmarks.get(id);
     if (!existing) throw new Error(`Bookmark with id '${id}' not found`);
 
@@ -492,9 +557,9 @@ export async function executeMcpTool(toolName: string, args: Record<string, unkn
     if (read !== undefined) updates.read = read;
     if (pinned !== undefined) updates.pinned = pinned;
 
-    await db.transaction('rw', db.bookmarks, db.tags, async () => {
+    await libraryWrite(async () => {
       if (tagNames !== undefined) updates.tagIds = await resolveTagIds(tagNames);
-      await updateBookmark(id, updates);
+      await updateBookmark(id, updates, expectedUpdatedAt ?? existing.updatedAt);
     });
     const updated = await db.bookmarks.get(id);
     return (await getBookmarksWithResolvedTags(updated ? [updated] : []))[0];

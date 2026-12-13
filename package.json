@@ -8,10 +8,13 @@
     "test": "vitest",
     "coverage": "vitest run --coverage",
     "typecheck": "tsc -b",
-    "build": "npm run typecheck && vite build && cp manifest.json dist/manifest.json && cp -r public/icons dist/icons/",
+    "build": "npm run typecheck && vite build && cp manifest.json dist/manifest.json",
     "lint": "eslint .",
     "preview": "vite preview",
-    "mcp": "tsx mcp-server/server.ts"
+    "mcp": "tsx mcp-server/server.ts",
+    "proxy": "tsx mcp-server/server.ts --daemon",
+    "mcp:client": "tsx mcp-server/server.ts --client",
+    "test:restore": "node --import tsx scripts/restore-drill.mjs"
   },
   "dependencies": {
     "@headlessui/react": "^2.2.9",

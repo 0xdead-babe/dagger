@@ -52,10 +52,12 @@ export const useSearch = (
     if (!ready || !workerRef.current) return;
     const worker = workerRef.current;
     const next = new Map<string, string>();
+    const initial = snapshotRef.current.size === 0;
+    if (initial) worker.postMessage({ type: "INIT", payload: allBookmarks } satisfies WorkerIncomingMessage);
     for (const bookmark of allBookmarks) {
       const signature = JSON.stringify(bookmark);
       next.set(bookmark.id, signature);
-      if (snapshotRef.current.get(bookmark.id) !== signature) {
+      if (!initial && snapshotRef.current.get(bookmark.id) !== signature) {
         worker.postMessage({ type: "UPSERT", payload: bookmark } satisfies WorkerIncomingMessage);
       }
     }
@@ -64,6 +66,11 @@ export const useSearch = (
     }
     snapshotRef.current = next;
 
+  }, [ready, allBookmarks]);
+
+  useEffect(() => {
+    if (!ready || !workerRef.current) return;
+    const worker = workerRef.current;
     const requestId = ++requestIdRef.current;
     if (!hasSearch) return;
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -77,11 +84,11 @@ export const useSearch = (
     return () => clearTimeout(timeout);
   }, [ready, allBookmarks, searchTerm, filterRead, filterTagIdsKey, hasSearch]);
 
+  const byId = useMemo(() => new Map(allBookmarks.map(bookmark => [bookmark.id, bookmark])), [allBookmarks]);
   const results = useMemo(() => {
     if (!hasSearch) return allBookmarks;
-    const byId = new Map(allBookmarks.map((bookmark) => [bookmark.id, bookmark]));
     return resultIds.map((id) => byId.get(id)).filter((bookmark): bookmark is Bookmark => bookmark !== undefined);
-  }, [allBookmarks, resultIds, hasSearch]);
+  }, [allBookmarks, resultIds, hasSearch, byId]);
 
   return { results, isSearching: hasSearch && (!ready || isSearching) };
 };

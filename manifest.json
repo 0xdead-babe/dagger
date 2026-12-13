@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "Dagger",
   "version": "1.0.0",
+  "minimum_chrome_version": "116",
   "description": "A browser extension for advanced bookmark and resource management.",
   "action": {
     "default_popup": "index.html",
@@ -18,28 +19,10 @@
     "128": "/icons/icon-128.png"
   },
   "permissions": [
-    "activeTab",
     "storage",
+    "alarms",
     "tabs",
-    "notifications",
-    "bookmarks",
-    "scripting"
-  ],
-  "host_permissions": [
-    "<all_urls>"
-  ],
-  "content_scripts": [
-    {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
-      "run_at": "document_end"
-    }
-  ],
-  "web_accessible_resources": [
-    {
-      "resources": ["index.html", "assets/*", "icons/*"],
-      "matches": ["<all_urls>"]
-    }
+    "notifications"
   ],
   "commands": {
     "_execute_action": {
@@ -70,5 +53,12 @@
       },
       "description": "Open Command Palette"
     }
-  }
+  },
+  "optional_permissions": [
+    "bookmarks"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ]
 }

@@ -71,11 +71,11 @@ describe('MCP bookmark tools', () => {
 
   it('moves deleted bookmarks to Trash and restores them through MCP', async () => {
     await db.bookmarks.add({ id: 'recoverable', url: 'https://example.com', title: 'Recoverable', tagIds: [], createdAt: 1, updatedAt: 1 });
-    expect(await executeMcpTool('delete_bookmark', { id: 'recoverable' })).toEqual({ success: true, deletedId: 'recoverable', trashedId: 'recoverable' });
+    const deleted = await executeMcpTool('delete_bookmark', { id: 'recoverable' }) as { trashedId: string };
     const entries = await executeMcpTool('list_trash', {}) as Array<{ id: string; kind: string }>;
     expect(entries).toHaveLength(1);
     expect(entries[0].kind).toBe('bookmark');
-    await executeMcpTool('restore_trash_item', { id: entries[0].id });
+    await executeMcpTool('restore_trash_item', { id: deleted.trashedId });
     expect((await db.bookmarks.get('recoverable'))?.title).toBe('Recoverable');
     expect(await db.trash.count()).toBe(0);
   });

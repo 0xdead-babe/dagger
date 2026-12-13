@@ -18,16 +18,12 @@ export default defineConfig({
     rollupOptions: {
       input: {
         index: 'index.html',
-        background: 'src/background/index.ts',
-        content: 'src/content/index.ts'
+        background: 'src/background/index.ts'
       },
       output: {
         entryFileNames: (chunkInfo) => {
           if (chunkInfo.name === 'background') {
             return 'background.js';
-          }
-          if (chunkInfo.name === 'content') {
-            return 'content.js';
           }
           return 'assets/[name]-[hash].js';
         }

@@ -21,8 +21,8 @@ export function BookmarksProvider({ children }: { children: ReactNode }) {
     return await addBookmark(bookmark);
   };
 
-  const handleUpdateBookmark = async (id: string, updates: Partial<Bookmark>) => {
-    await updateBookmark(id, updates);
+  const handleUpdateBookmark = async (id: string, updates: Partial<Bookmark>, expectedUpdatedAt?: number) => {
+    await updateBookmark(id, updates, expectedUpdatedAt);
   };
 
   const handleDeleteBookmark = async (id: string) => {

@@ -1,30 +1,10 @@
 import { z } from "zod";
-import { db } from "../db/client";
+import { db, libraryWrite } from "../db/client";
 import type { Bookmark, Tag } from "../types/entities";
 import { bookmarkUrlKey, isSafeBookmarkUrl } from "../utils/url";
+import { BACKUP_LIMIT_BYTES, mirrorChecksum, validateMirrorData } from "../durability/snapshot";
 
-const nonEmptyString = z.string().trim().min(1);
-const timestamp = z.number().int().nonnegative().finite();
-
-const tagSchema = z.object({
-  id: nonEmptyString,
-  name: nonEmptyString,
-  color: z.string().optional(),
-  createdAt: timestamp,
-});
-
-const bookmarkSchema = z.object({
-  id: nonEmptyString,
-  url: nonEmptyString,
-  title: nonEmptyString,
-  description: z.string().optional(),
-  favicon: z.string().optional(),
-  tagIds: z.array(nonEmptyString),
-  read: z.boolean().optional(),
-  pinned: z.boolean().optional(),
-  createdAt: timestamp,
-  updatedAt: timestamp,
-});
+import { bookmarkSchema, tagSchema } from "../db/schema";
 
 const backupSchema = z.object({
   version: z.literal(1).optional(),
@@ -39,13 +19,16 @@ export interface ImportResult {
   unsupportedSkipped: number;
 }
 
+function readJson(content: string): unknown {
+  try { return JSON.parse(content); }
+  catch { throw new Error("The file is not valid JSON."); }
+}
+
 export function parseBackup(content: string) {
-  let value: unknown;
-  try {
-    value = JSON.parse(content);
-  } catch {
-    throw new Error("The file is not valid JSON.");
-  }
+  return parseLegacyBackup(readJson(content));
+}
+
+function parseLegacyBackup(value: unknown) {
 
   const result = backupSchema.safeParse(value);
   if (!result.success) {
@@ -65,10 +48,33 @@ export function parseBackup(content: string) {
   return result.data;
 }
 
-export async function importBackup(content: string): Promise<ImportResult> {
-  const backup = parseBackup(content);
-
-  return db.transaction("rw", db.tags, db.bookmarks, async () => {
+export async function importBackup(content: string, mode?: "restore" | "merge"): Promise<ImportResult> {
+  if (new TextEncoder().encode(content).byteLength > BACKUP_LIMIT_BYTES) throw new Error("Backup exceeds the 50 MiB limit.");
+  const raw = readJson(content);
+  const file = raw as Record<string, unknown> | null;
+  const full = file?.format === "dagger-disk-mirror" || file?.format === "dagger-backup";
+  let backup;
+  if (full) {
+    const supported = file.version === (file.format === "dagger-backup" ? 2 : 1);
+    if (!supported || typeof file.checksum !== "string") throw new Error("Unsupported backup format.");
+    backup = validateMirrorData(file.data);
+    if (await mirrorChecksum(backup) !== file.checksum) throw new Error("Backup checksum does not match its contents.");
+  } else {
+    if (file?.format !== undefined) throw new Error("Unsupported file format. Original recovery records require offline repair.");
+    backup = { ...parseLegacyBackup(raw), trash: [] };
+  }
+  if (mode === "restore" || (full && mode !== "merge")) {
+    const data = full ? backup : validateMirrorData(backup);
+    return libraryWrite(async () => {
+      const counts = await Promise.all([db.bookmarks.count(), db.tags.count(), db.trash.count()]);
+      if (counts.some(count => count > 0)) throw new Error("Restore requires an empty library. Choose Merge bookmarks to import active records into this library.");
+      await db.tags.bulkAdd(data.tags);
+      await db.bookmarks.bulkAdd(data.bookmarks);
+      await db.trash.bulkAdd(data.trash);
+      return { bookmarksAdded: data.bookmarks.length, tagsAdded: data.tags.length, duplicatesSkipped: 0, unsupportedSkipped: 0 };
+    });
+  }
+  return libraryWrite(async () => {
     const [existingTags, existingBookmarks] = await Promise.all([
       db.tags.toArray(),
       db.bookmarks.toArray(),
@@ -106,7 +112,7 @@ export async function importBackup(content: string): Promise<ImportResult> {
       newBookmarks.push({
         ...bookmark,
         id: crypto.randomUUID(),
-        tagIds: [...new Set(bookmark.tagIds.map((id) => oldToNewId.get(id)!))],
+        tagIds: [...new Set(bookmark.tagIds.flatMap(id => oldToNewId.has(id) ? [oldToNewId.get(id)!] : []))],
       });
     }
 
@@ -121,71 +127,4 @@ export async function importBackup(content: string): Promise<ImportResult> {
   });
 }
 
-export async function importBrowserBookmarks(
-  tree: chrome.bookmarks.BookmarkTreeNode[],
-): Promise<ImportResult> {
-  return db.transaction("rw", db.tags, db.bookmarks, async () => {
-    const [existingTags, existingBookmarks] = await Promise.all([
-      db.tags.toArray(),
-      db.bookmarks.toArray(),
-    ]);
-    const tagByName = new Map(existingTags.map((tag) => [tag.name.toLocaleLowerCase(), tag.id]));
-    const existingUrls = new Set(existingBookmarks.map((bookmark) => bookmarkUrlKey(bookmark.url)));
-    const newTags: Tag[] = [];
-    const newBookmarks: Bookmark[] = [];
-    let duplicatesSkipped = 0;
-    let unsupportedSkipped = 0;
-
-    const visit = (nodes: chrome.bookmarks.BookmarkTreeNode[], folderNames: string[]) => {
-      for (const node of nodes) {
-        if (node.url) {
-          if (!isSafeBookmarkUrl(node.url)) {
-            unsupportedSkipped++;
-            continue;
-          }
-          const key = bookmarkUrlKey(node.url);
-          if (existingUrls.has(key)) {
-            duplicatesSkipped++;
-            continue;
-          }
-          existingUrls.add(key);
-          const tagIds = folderNames.map((name) => {
-            const key = name.toLocaleLowerCase();
-            let id = tagByName.get(key);
-            if (!id) {
-              id = crypto.randomUUID();
-              newTags.push({ id, name, createdAt: Date.now() });
-              tagByName.set(key, id);
-            }
-            return id;
-          });
-          const createdAt = node.dateAdded || Date.now();
-          newBookmarks.push({
-            id: crypto.randomUUID(),
-            url: node.url,
-            title: node.title || node.url,
-            description: "",
-            tagIds: [...new Set(tagIds)],
-            read: false,
-            createdAt,
-            updatedAt: createdAt,
-          });
-        } else if (node.children) {
-          const name = node.title.trim();
-          const isRootFolder = ["Bookmarks bar", "Other bookmarks", "Mobile bookmarks"].includes(name);
-          visit(node.children, name && !isRootFolder ? [...folderNames, name] : folderNames);
-        }
-      }
-    };
-
-    visit(tree, []);
-    await db.tags.bulkAdd(newTags);
-    await db.bookmarks.bulkAdd(newBookmarks);
-    return {
-      bookmarksAdded: newBookmarks.length,
-      tagsAdded: newTags.length,
-      duplicatesSkipped,
-      unsupportedSkipped,
-    };
-  });
-}
+export { importBrowserBookmarks } from "./browserMigration";

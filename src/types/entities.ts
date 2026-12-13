@@ -1,4 +1,11 @@
+export interface BrowserPlacement {
+  key: string;
+  parent: string;
+  index: number;
+}
+
 export interface Tag {
+  browserFolder?: BrowserPlacement;
   id: string;
   name: string;
   color?: string;
@@ -6,6 +13,7 @@ export interface Tag {
 }
 
 export interface Bookmark {
+  browserNode?: BrowserPlacement;
   id: string;
   url: string;
   title: string;

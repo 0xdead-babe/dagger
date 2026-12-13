@@ -1,4 +1,5 @@
-import { db } from "./client";
+import { tagSchema } from "./schema";
+import { db, libraryWrite } from "./client";
 import { type Tag } from "../types/entities";
 import { moveTagToTrash } from "./trash";
 
@@ -12,7 +13,7 @@ export const addTag = async (
     createdAt: Date.now(),
   };
 
-  await db.tags.add(tag);
+  await libraryWrite(() => db.tags.add(tagSchema.parse(tag)));
   return id;
 };
 
@@ -20,8 +21,11 @@ export const updateTag = async (
   id: string,
   data: Partial<Omit<Tag, "id" | "createdAt">>,
 ): Promise<void> => {
-  const updated = await db.tags.update(id, data);
-  if (!updated) throw new Error("Tag not found.");
+  await libraryWrite(async () => {
+    const current = await db.tags.get(id);
+    if (!current) throw new Error("Tag not found.");
+    await db.tags.put(tagSchema.parse({ ...current, ...data, id }));
+  });
 };
 
 export const deleteTag = async (id: string): Promise<void> => {

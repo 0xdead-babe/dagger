@@ -1,0 +1,48 @@
+name: Bookmark recovery checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: yarn install --frozen-lockfile
+      - run: npm run lint
+      - run: npm test -- --run --maxWorkers=4
+      - run: npm run build
+      - id: browser
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+      - run: npm run test:restore
+        env:
+          CHROME_BIN: ${{ steps.browser.outputs.chrome-path }}
+          DAGGER_DRILL_BOOKMARKS: "10000"
+      - name: Start the installed unit in a fresh user manager
+        shell: bash
+        run: |
+          set -euo pipefail
+          account=dagger-ci
+          sudo useradd --create-home "$account"
+          uid=$(id -u "$account")
+          project=$(mktemp -d)
+          cp -a . "$project/project"
+          sudo chown -R "$account:$account" "$project"
+          sudo loginctl enable-linger "$account"
+          sudo systemctl start "user@$uid"
+          as_user=(sudo -u "$account" -H env "XDG_RUNTIME_DIR=/run/user/$uid" "PATH=$PATH")
+          token="$project/test-token"
+          "${as_user[@]}" sh -c 'umask 077; cat /proc/sys/kernel/random/uuid > "$1"' sh "$token"
+          "${as_user[@]}" "$project/project/scripts/install-user-service.sh" --token-file "$token"
+          sudo systemctl restart "user@$uid"
+          "${as_user[@]}" systemctl --user is-active --quiet dagger-proxy.service
+          for attempt in {1..30}; do
+            if (echo > /dev/tcp/127.0.0.1/3004) 2>/dev/null; then exit 0; fi
+            sleep 1
+          done
+          "${as_user[@]}" journalctl --user -u dagger-proxy.service --no-pager
+          exit 1

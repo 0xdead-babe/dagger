@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { db } from "../../db/client";
 import { importBackup, importBrowserBookmarks } from "../importExportData";
+import { mirrorChecksum } from "../../durability/snapshot";
 
 const backup = {
   version: 1,
@@ -80,13 +81,39 @@ describe("backup import", () => {
   });
 });
 
+describe("disk mirror import", () => {
+  beforeEach(async () => {
+    await db.bookmarks.clear();
+    await db.tags.clear();
+    await db.trash.clear();
+  });
+
+  it("restores a verified mirror including Trash into an empty library", async () => {
+    const data = { bookmarks: backup.bookmarks, tags: backup.tags, trash: [{
+      id: "deleted", kind: "bookmark" as const, deletedAt: 400, bookmark: { ...backup.bookmarks[0], id: "old-deleted" },
+    }] };
+    const file = { format: "dagger-disk-mirror", version: 1, checksum: await mirrorChecksum(data), data };
+    expect(await importBackup(JSON.stringify(file))).toMatchObject({ bookmarksAdded: 1, tagsAdded: 1 });
+    expect(await db.trash.count()).toBe(1);
+    await expect(importBackup(JSON.stringify(file))).rejects.toThrow("empty library");
+  });
+
+  it("rejects a tampered disk mirror before changing data", async () => {
+    const data = { bookmarks: backup.bookmarks.map((bookmark) => ({ ...bookmark })), tags: backup.tags, trash: [] };
+    const file = { format: "dagger-disk-mirror", version: 1, checksum: await mirrorChecksum(data), data };
+    file.data.bookmarks[0].title = "Changed";
+    await expect(importBackup(JSON.stringify(file))).rejects.toThrow("checksum");
+    expect(await db.bookmarks.count()).toBe(0);
+  });
+});
+
 describe("browser bookmark import", () => {
   beforeEach(async () => {
     await db.bookmarks.clear();
     await db.tags.clear();
   });
 
-  it("converts nested folders to tags and skips repeated URLs", async () => {
+  it("preserves folder identity and distinct native bookmarks with repeated URLs", async () => {
     const tree = [{
       id: "0",
       title: "Bookmarks bar",
@@ -102,14 +129,23 @@ describe("browser bookmark import", () => {
     }] as chrome.bookmarks.BookmarkTreeNode[];
 
     expect(await importBrowserBookmarks(tree)).toEqual({
-      bookmarksAdded: 1,
-      tagsAdded: 1,
-      duplicatesSkipped: 1,
+      bookmarksAdded: 2,
+      tagsAdded: 2,
+      duplicatesSkipped: 0,
       unsupportedSkipped: 1,
     });
-    const tag = await db.tags.toCollection().first();
-    const bookmark = await db.bookmarks.toCollection().first();
+    const tag = await db.tags.where("name").equals("Work").first();
+    const bookmark = await db.bookmarks.where("title").equals("Example").first();
     expect(tag?.name).toBe("Work");
-    expect(bookmark).toMatchObject({ createdAt: 123, updatedAt: 123, tagIds: [tag?.id] });
+    expect(bookmark).toMatchObject({ createdAt: 123, updatedAt: 123 });
+    expect(bookmark?.tagIds).toContain(tag?.id);
   });
+});
+
+it("rejects a checksummed mirror with an invisible bookmark or malformed Trash entry", async () => {
+  for (const data of [{ bookmarks: [{ id: "invisible" }], tags: [], trash: [] },
+    { bookmarks: [], tags: [], trash: [{ id: "broken", kind: "tag", deletedAt: 1 }] }]) {
+    const checksum = await mirrorChecksum(data as never);
+    await expect(importBackup(JSON.stringify({ format: "dagger-disk-mirror", version: 1, data, checksum }))).rejects.toThrow("Invalid library record");
+  }
 });

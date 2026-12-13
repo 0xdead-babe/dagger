@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useMemo } from "react";
 import { useBookmarks } from "@/hooks/useBookmarks";
 import { Loader2, Save, AlertTriangle, Link2 } from "lucide-react";
 import { z } from "zod";
@@ -54,7 +54,7 @@ function BookmarkForm({ initialResource, onSave, onCancel }: BookmarkFormProps) 
     control,
     setValue,
     getValues,
-    formState: { errors, isSubmitting },
+    formState: { errors, isSubmitting, dirtyFields },
   } = methods;
 
   const url = useWatch({ control, name: "url" });
@@ -71,92 +71,30 @@ function BookmarkForm({ initialResource, onSave, onCancel }: BookmarkFormProps) 
     return bookmarks.find((bookmark) => bookmarkUrlKey(bookmark.url) === key) ?? null;
   }, [url, bookmarks, initialResource?.id, isSubmitting]);
 
-  useEffect(() => {
-    const fetchTitle = async (isActive: boolean) => {
-      const currentUrl = getValues("url");
-      const isValidUrl = BookmarkFormSchema.shape.url.safeParse(currentUrl).success;
-
-      if (isValidUrl) {
-        setLoadingTitle(true);
-        setErrorTitle("");
-        try {
-          if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id) {
-            chrome.runtime.sendMessage(
-              { type: "FETCH_TITLE", payload: { url: currentUrl } },
-              (response: { title: string | null; error?: string }) => {
-                if (!isActive) return;
-                setLoadingTitle(false);
-                if (chrome.runtime.lastError) {
-                  setErrorTitle(ERROR_MESSAGES.NETWORK_ERROR);
-                  return;
-                }
-                if (response && response.title) {
-                  // Only set title if user hasn't typed a custom one
-                  const currentTitle = getValues("title");
-                  if (!currentTitle) {
-                    setValue("title", response.title, { shouldValidate: true });
-                  }
-                } else {
-                  setErrorTitle(ERROR_MESSAGES.TITLE_NOT_DETECTED);
-                }
-              }
-            );
-          } else {
-            // Fallback for non-extension context or if not available (e.g., local dev)
-            try {
-              const res = await fetch(currentUrl);
-              const html = await res.text();
-              const match = html.match(/<title[^>]*>([^<]+)<\/title>/i);
-              if (!isActive) return;
-              if (match && match[1]) {
-                const currentTitle = getValues("title");
-                if (!currentTitle) {
-                  setValue("title", match[1].trim(), { shouldValidate: true });
-                }
-              } else {
-                setErrorTitle(ERROR_MESSAGES.TITLE_NOT_DETECTED);
-              }
-            } catch (err) {
-              if (!isActive) return;
-              console.error("Fallback fetch error (CORS expected):", err);
-              setErrorTitle(ERROR_MESSAGES.NETWORK_ERROR);
-            } finally {
-              if (isActive) setLoadingTitle(false);
-            }
-          }
-        } catch (error) {
-          if (!isActive) return;
-          console.error("Error sending message for title:", error);
-          setErrorTitle(ERROR_MESSAGES.NETWORK_ERROR);
-          setLoadingTitle(false);
-        }
-      } else {
-        if (isActive && !getValues("title")) {
-          setValue("title", "", { shouldValidate: true });
-          setErrorTitle("");
-        }
+  async function fetchTitle() {
+    const requested = getValues("url");
+    if (!isSafeBookmarkUrl(requested)) return;
+    setLoadingTitle(true);
+    setErrorTitle("");
+    try {
+      if (!await chrome.permissions.request({ origins: [new URL(requested).origin + "/*"] })) {
+        throw new Error("Site access was declined.");
       }
-    };
-
-    let isActive = true;
-    let handler: NodeJS.Timeout | undefined;
-
-    if (!initialResource?.id && url) {
-      // Small debounce
-      handler = setTimeout(() => fetchTitle(isActive), 800);
-    }
-
-    return () => {
-      isActive = false;
-      if (handler) clearTimeout(handler);
-    };
-  }, [url, initialResource?.id, setValue, getValues]);
+      const response = await chrome.runtime.sendMessage({ type: "FETCH_TITLE", payload: { url: requested } });
+      if (requested !== getValues("url")) return;
+      if (!response?.title) throw new Error("Page title unavailable. Enter a title manually.");
+      if (!getValues("title")) setValue("title", response.title, { shouldValidate: true, shouldDirty: true });
+    } catch (error) {
+      setErrorTitle(error instanceof Error ? error.message : "Title lookup failed.");
+    } finally { setLoadingTitle(false); }
+  }
 
   const onSubmit: SubmitHandler<BookmarkFormInputs> = async (data) => {
     setSaveError("");
     try {
       if (initialResource?.id) {
-        await updateBookmark(initialResource.id, data);
+        const patch = Object.fromEntries(Object.entries(data).filter(([key]) => dirtyFields[key as keyof BookmarkFormInputs]));
+        if (Object.keys(patch).length) await updateBookmark(initialResource.id, patch, initialResource.updatedAt);
       } else {
         await addBookmark(data);
       }
@@ -187,6 +125,7 @@ function BookmarkForm({ initialResource, onSave, onCancel }: BookmarkFormProps) 
                 aria-describedby={errors.url ? "url-error" : errorTitle && !title ? "url-title-hint" : undefined}
                 {...methods.register("url")}
               />
+              {typeof chrome !== "undefined" && chrome.runtime?.id && !title && isSafeBookmarkUrl(url) && <button type="button" className="soft-btn" disabled={loadingTitle} onClick={fetchTitle}>Fetch page title</button>}
               {loadingTitle && (
                 <Loader2 className="absolute right-3 top-3 h-[18px] w-[18px] animate-spin text-text-secondary" aria-label="Fetching page title" />
               )}
