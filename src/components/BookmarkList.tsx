@@ -19,6 +19,24 @@ interface BookmarkListProps {
   onAddBookmark: () => void;
 }
 
+function LibraryLoading() {
+  const [delayed, setDelayed] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setDelayed(true), 4000);
+    return () => clearTimeout(timer);
+  }, []);
+  return delayed ? (
+    <div role="status" className="card p-4 text-sm">
+      <p>Still opening the bookmark database. Close other Dagger windows if an update is pending.</p>
+      <button type="button" className="soft-btn mt-2" onClick={() => location.reload()}>Reload library</button>
+    </div>
+  ) : (
+    <div className="card" role="status" aria-label="Loading bookmark library">
+      <SkeletonCard /><SkeletonCard /><SkeletonCard /><SkeletonCard isLast />
+    </div>
+  );
+}
+
 function BookmarkList({
   searchTerm,
   filterRead,
@@ -141,15 +159,10 @@ function BookmarkList({
   return (
     <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto pr-1.5 custom-scrollbar">
       {actionError && <div role="alert" className="mb-2 rounded border border-red-400/40 p-2 text-[11.5px] text-red-400">{actionError}</div>}
-      {isLoading || isSearching ? (
-        <div className="pb-4">
-          <div className="card">
-            <SkeletonCard />
-            <SkeletonCard />
-            <SkeletonCard />
-            <SkeletonCard isLast />
-          </div>
-        </div>
+      {isLoading ? (
+        <LibraryLoading />
+      ) : isSearching && bookmarks.length > 0 ? (
+        <div role="status" className="p-4 text-sm text-text-secondary">Searching bookmarks…</div>
       ) : results && (pinnedResults.length > 0 || unpinnedResults.length > 0) ? (
         <div className="pb-4 space-y-3">
           {/* Pinned section */}
@@ -217,7 +230,7 @@ function BookmarkList({
         </div>
       ) : (
         <div className="flex flex-col items-center justify-center text-center px-8 py-16 gap-1.5">
-          {searchTerm || filterRead !== undefined || filterTagIds.length > 0 ? (
+          {bookmarks.length > 0 && (searchTerm.trim() || filterRead !== undefined || filterTagIds.length > 0) ? (
             <>
               <div className="text-[14px] font-medium text-text-primary">
                 No matching bookmarks

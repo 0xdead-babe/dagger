@@ -1,15 +1,13 @@
 import { useRef, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
-import { AlertTriangle, Download, RotateCcw, SearchCheck, Trash2 } from "lucide-react";
+import { AlertTriangle, RotateCcw, SearchCheck, Trash2 } from "lucide-react";
 import { db } from "../db/client";
 import { deleteBookmark } from "../db/bookmarks";
 import { emptyTrash, permanentlyDeleteTrashEntry, restoreTrashEntry } from "../db/trash";
 import type { Bookmark, TrashEntry } from "../types/entities";
 import BookmarkForm from "../components/BookmarkForm";
 import Modal from "../components/Modal";
-import { downloadBackup, downloadRepairCopy } from "./backup";
 import { repairOrphanTagReferences, runHealthScan, type HealthReport } from "./health";
-import { useBackupReminder } from "./useBackupReminder";
 import { DiskMirrorPanel } from "../durability/DiskMirrorPanel";
 
 function entryLabel(entry: TrashEntry): string {
@@ -19,7 +17,6 @@ function entryLabel(entry: TrashEntry): string {
 
 export function RecoveryCenter() {
   const trash = useLiveQuery(() => db.trash.orderBy("deletedAt").reverse().toArray(), []);
-  const reminder = useBackupReminder();
   const [report, setReport] = useState<HealthReport | null>(null);
   const [editing, setEditing] = useState<Bookmark | null>(null);
   const [busy, setBusy] = useState(false);
@@ -67,36 +64,21 @@ export function RecoveryCenter() {
   };
 
   return (
-    <section className="mb-10 space-y-4" aria-labelledby="recovery-heading">
+    <section className="space-y-4" aria-labelledby="recovery-heading">
       <div>
         <h2 id="recovery-heading" className="text-[18px] font-semibold text-text-primary">Recovery center</h2>
-        <p className="mt-1 text-[12px] text-text-secondary">Restore deleted items, check local data, and keep an external backup.</p>
+        <p className="mt-1 text-[12px] text-text-secondary">Manage automatic disk snapshots, restore deleted items, and check local data.</p>
       </div>
 
       <DiskMirrorPanel />
 
       <div className="card p-4 space-y-3">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h3 className="text-[13px] font-semibold text-text-primary">Backup</h3>
-            <p className="mt-1 text-[11.5px] text-text-secondary">{reminder.lastExportRequestedAt === null ? "No export requested yet." : `Last export requested ${new Date(reminder.lastExportRequestedAt).toLocaleString()}.`} Full backups include bookmarks, tags, and Trash. Check that your file was saved.</p>
-          </div>
-          <button type="button" disabled={busy} onClick={() => void act(downloadBackup, "Backup download requested. Check your Downloads folder.")} className="add-btn shrink-0 !text-[11px] !px-2.5 !py-1.5"><Download size={13} /> Export</button>
-        </div>
-        <details className="text-[12px] text-text-secondary">
-          <summary>Export original records for repair</summary>
-          <p>Use this if validation or the backup size limit blocks a full backup. This file contains the original records for offline repair.</p>
-          <button type="button" className="soft-btn" disabled={busy} onClick={() => void act(downloadRepairCopy, "Original records download requested.")}>Download original records</button>
-        </details>
-      </div>
-
-      <div className="card p-4 space-y-3">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-[13px] font-semibold text-text-primary">Trash <span className="text-text-secondary font-normal">({trash?.length ?? 0})</span></h3>
             <p className="mt-1 text-[11.5px] text-text-secondary">Deleted items stay here until you permanently remove them. Full backups include Trash.</p>
           </div>
-          {(trash?.length ?? 0) > 0 && <button type="button" disabled={busy} onClick={clearTrash} className="text-[11px] text-red-400 hover:text-red-300">Empty Trash</button>}
+          {(trash?.length ?? 0) > 0 && <button type="button" disabled={busy} onClick={clearTrash} className="soft-btn settings-btn !text-red-400">Empty Trash</button>}
         </div>
         {trash === undefined ? <p className="text-[11.5px] text-text-secondary">Loading Trash…</p> : trash.length === 0 ? <p className="text-[11.5px] text-text-secondary">Trash is empty.</p> : (
           <div className="space-y-1">
@@ -117,12 +99,12 @@ export function RecoveryCenter() {
       </div>
 
       <div className="card p-4 space-y-3">
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-[13px] font-semibold text-text-primary">Data health</h3>
             <p className="mt-1 text-[11.5px] text-text-secondary">Scan local records for duplicate URLs, unsafe URLs, and broken tag references. No sites are contacted.</p>
           </div>
-          <button type="button" disabled={busy} onClick={() => void scan()} className="add-btn shrink-0 !text-[11px] !px-2.5 !py-1.5"><SearchCheck size={13} /> Scan</button>
+          <button type="button" disabled={busy} onClick={() => void scan()} className="soft-btn settings-btn"><SearchCheck size={14} aria-hidden="true" /> Scan library</button>
         </div>
         {report && (
           <div className="space-y-3 text-[11.5px] text-text-secondary">

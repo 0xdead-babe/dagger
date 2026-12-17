@@ -12,7 +12,7 @@ export function BackupNudge({ onOpenRecovery }: { onOpenRecovery: () => void }) 
   const mirror = useMirrorStatus();
   const [error, setError] = useState("");
   if (mirror.configured) {
-    if (mirror.state === "healthy" || mirror.state === "checking") return null;
+    if (mirror.state === "healthy" || mirror.state === "checking" || mirror.state === "empty") return null;
     return (
       <div role="alert" className="mx-3.5 mb-3 rounded-lg border border-amber-500/45 bg-amber-950/30 px-3 py-2.5 text-[12px] text-text-primary">
         <div className="flex items-start gap-2">
@@ -47,7 +47,7 @@ export function BackupNudge({ onOpenRecovery }: { onOpenRecovery: () => void }) 
           {error && <p className="mt-1 text-red-400">{error}</p>}
           <div className="mt-2 flex flex-wrap gap-2">
             <button type="button" onClick={handleExport} className="add-btn !px-2.5 !py-1 !text-[11px]"><Download size={12} /> Export backup</button>
-            <button type="button" onClick={onOpenRecovery} className="rounded px-2 py-1 text-text-secondary hover:text-text-primary">Recovery center</button>
+            <button type="button" onClick={onOpenRecovery} className="rounded px-2 py-1 text-text-secondary hover:text-text-primary">Backup settings</button>
           </div>
         </div>
         <button type="button" onClick={() => snoozeBackupReminder()} title="Remind me in 7 days" aria-label="Remind me in 7 days" className="rounded p-1 text-text-secondary hover:text-text-primary"><X size={14} /></button>

@@ -92,6 +92,28 @@ async function settings(browser) {
   await waitFor(() => browser.evaluate("!!document.querySelector('input[type=file]')"), "restore control");
 }
 
+async function waitForMirror(browser, operation, label) {
+  try {
+    await waitFor(operation, label);
+  } catch (error) {
+    const diagnostics = await browser.evaluate(`Promise.all(["MCP_STATUS", "MIRROR_STATUS"].map(type => chrome.runtime.sendMessage({ type })))`);
+    throw new Error(error.message + " " + JSON.stringify(diagnostics), { cause: error });
+  }
+}
+
+async function clickButton(browser, label) {
+  await browser.evaluate(`(() => {
+    const button = Array.from(document.querySelectorAll("button")).find(item => item.textContent.trim() === ${JSON.stringify(label)});
+    if (!button || button.disabled) throw new Error("Button unavailable: " + ${JSON.stringify(label)});
+    button.click();
+  })()`);
+}
+
+async function enterInput(browser, id, value) {
+  await browser.evaluate(`(() => { const input = document.getElementById(${JSON.stringify(id)}); input.focus(); input.select(); })()`);
+  await browser.page("Input.insertText", { text: value });
+}
+
 async function restore(browser, file) {
   const { root: document } = await browser.page("DOM.getDocument");
   const { nodeId } = await browser.page("DOM.querySelector", { nodeId: document.nodeId, selector: "input[type=file]" });
@@ -145,12 +167,50 @@ try {
   let exported;
   let editedChecksum;
   await inBrowser(primary, async browser => {
+    const emptyLibrary = () => browser.evaluate("document.body.innerText.includes('Save your first page to get started')");
+    await waitFor(emptyLibrary, "empty library");
+    await clickButton(browser, "Unread");
+    await waitFor(emptyLibrary, "empty library with an active filter");
+    await clickButton(browser, "All");
     await settings(browser);
+    for (const width of [450, 900]) {
+      await browser.page("Emulation.setDeviceMetricsOverride", { width, height: 700, deviceScaleFactor: 1, mobile: false });
+      const layout = await browser.evaluate(`(() => {
+        const data = document.querySelector('section[aria-labelledby="settings-data-heading"]');
+        const rect = data.getBoundingClientRect();
+        const actions = [...data.querySelectorAll(".settings-btn")].filter(button => !button.closest("details:not([open])"));
+        return {
+          backupButtons: [...document.querySelectorAll("button")].filter(button => button.textContent.trim() === "Download full backup").length,
+          actions: actions.map(button => {
+            const box = button.getBoundingClientRect();
+            return { height: box.height, fits: box.left >= rect.left && box.right <= rect.right };
+          }),
+        };
+      })()`);
+      assert.equal(layout.backupButtons, 1);
+      assert.equal(layout.actions.length, 5);
+      assert.equal(new Set(layout.actions.map(action => action.height)).size, 1);
+      assert.ok(layout.actions.every(action => action.height >= 42 && action.fits), `Settings buttons fit at ${width}px`);
+    }
+    await browser.page("Emulation.clearDeviceMetricsOverride");
     await browser.page("ServiceWorker.enable");
     await browser.page("ServiceWorker.stopAllWorkers");
+    await enterInput(browser, "proxy-url", `ws://localhost:${port}`);
+    await enterInput(browser, "proxy-token", randomUUID());
+    await clickButton(browser, "Connect");
+    await waitFor(() => browser.evaluate("document.body.innerText.includes('Pairing token rejected')"), "rejected pairing feedback");
+    await enterInput(browser, "proxy-token", token);
+    await clickButton(browser, "Connect");
+    const connected = () => browser.evaluate(`document.querySelector('[aria-label="Proxy connection"] strong')?.textContent === "Connected"`);
+    await waitFor(connected, "Connect button handshake confirmation");
+    await waitFor(() => browser.evaluate("document.body.innerText.includes('No snapshot yet')"), "empty mirror status");
+    await clickButton(browser, "Verify now");
+    await waitFor(() => browser.evaluate("document.body.innerText.includes('Verification complete.')"), "empty mirror verification");
+    await clickButton(browser, "Disconnect");
+    await waitFor(() => browser.evaluate(`document.querySelector('[aria-label="Proxy connection"] strong')?.textContent === "Disconnected"`), "manual disconnect");
+    await clickButton(browser, "Connect");
+    await waitFor(connected, "reconnection from Settings");
     await restore(browser, fixture);
-    const connect = { type: "MCP_CONNECT", payload: { url: `ws://127.0.0.1:${port}`, token } };
-    await browser.evaluate(`chrome.runtime.sendMessage(${JSON.stringify(connect)})`);
     const diskMatches = async expected => {
       try { return JSON.parse(await readFile(mirrorPath, "utf8")).checksum === expected; }
       catch (error) { if (error.code !== "ENOENT") throw error; }
@@ -172,7 +232,7 @@ try {
     Object.assign(expected.bookmarks[0], { pinned: false, updatedAt: changed.updatedAt });
     editedChecksum = await mirrorChecksum(expected);
     assert.equal(edited.checksum, editedChecksum);
-    await waitFor(() => diskMatches(editedChecksum), "mirror flush following worker termination");
+    await waitForMirror(browser, () => diskMatches(editedChecksum), "mirror flush following worker termination");
     console.log(`Edit, export, and verified disk flush across worker restart: ${Math.round(performance.now() - editStart)} ms.`);
   });
   await inBrowser(primary, async browser => {
@@ -193,11 +253,25 @@ try {
     assert.equal(await mirrorChecksum(second.data), editedChecksum);
   });
   console.log("Fresh-profile restore preserved all fields, IDs, duplicates, folders, and Trash.");
+  await inBrowser(path.join(root, "disk-recovery"), async browser => {
+    await settings(browser);
+    await enterInput(browser, "proxy-url", `ws://127.0.0.1:${port}`);
+    await enterInput(browser, "proxy-token", token);
+    await clickButton(browser, "Connect");
+    await waitForMirror(browser, () => browser.evaluate(`(() => {
+      const alert = document.querySelector('[role="alert"]');
+      if (alert && /mismatch|differ|rejected|failed/i.test(alert.textContent)) throw new Error(alert.textContent);
+      return document.body.innerText.includes('In sync');
+    })()`), "automatic recovery from disk");
+    const recovered = JSON.parse(await readFile(await exportFile(browser, path.join(root, "disk-export")), "utf8"));
+    assert.equal(await mirrorChecksum(recovered.data), editedChecksum);
+  });
+  console.log("Pairing an empty profile restored the verified disk snapshot.");
 } finally {
   if (proxy && proxy.exitCode === null && !proxy.signalCode) {
     const exited = once(proxy, "exit");
     proxy.kill();
     await exited;
   }
-  await rm(root, { recursive: true, force: true });
+  await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }

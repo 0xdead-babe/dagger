@@ -32,7 +32,7 @@ It uniquely features a robust background-synced architecture and native **Model 
 
 ## Recovery and data health
 
-Open **Settings → Recovery center** to restore items from Trash, run a local data health scan, or request a JSON backup download. Deleting a bookmark or tag moves it to Trash. Restoring a tag also restores its links to bookmarks. Trash is kept until you explicitly delete its items or empty it.
+Open **Settings → Recovery center** to restore items from Trash or run a local data health scan. Open **Settings → Data → Dagger backups** to download or restore a JSON backup. Deleting a bookmark or tag moves it to Trash. Restoring a tag also restores its links to bookmarks. Trash is kept until you explicitly delete its items or empty it.
 
 The health scan checks duplicate and unsafe URLs, duplicate tag names, and tag references that cannot be restored from Trash. It makes no network requests. You can review problem bookmarks before editing or moving them to Trash; removing orphan tag references requires confirmation.
 
@@ -107,6 +107,8 @@ The token is required. The proxy listens only on `127.0.0.1:3004`. Connect the e
 With dependencies installed, run `./scripts/install-user-service.sh` from this checkout. It prompts privately for the pairing token, writes a user systemd unit and a mode-`0600` token file, enables the service, and attempts to enable user lingering so it also starts before login. If lingering is unavailable, the service starts when you log in. The installer can also read a raw token from `--token-file PATH`; rerun it after changing the pairing token or moving the checkout. No root service is installed.
 
 Use `systemctl --user status dagger-proxy.service` for status and `journalctl --user -u dagger-proxy.service -f` for logs. `journalctl` reads the service logs; `systemctl` manages the service. The Node.js path and this checkout must remain available after reboot.
+
+Open **Settings → MCP Integration** in the installed extension and select **Connect**. **Connected** confirms that the proxy accepted the pairing token. If it rejects the token, paste the one used during installation into **Pairing token**, or copy the extension’s token and rerun the installer with it. Open **Recovery center → Disk mirror** and select **Verify now**. With an empty library and no existing snapshot, the panel shows **No snapshot yet**. Save a bookmark to create the first snapshot and check for **In sync**.
 
 ### Configure Claude Desktop
 The default proxy is mirror-only. To grant an assistant access, generate a separate random secret (for example with `openssl rand -hex 32`). Set `DAGGER_MCP_TOKEN` in both the proxy and the client. Keep `DAGGER_TOKEN` exclusively on the extension and proxy. The proxy grants read access by default when a client token exists. Set `DAGGER_MCP_ACCESS=write` on the proxy to allow mutation, or `off` to disable AI access. For the user service, put these optional variables in a private, mode-0600 `~/.config/dagger/mcp.env` and restart the service. Existing AI clients must switch to the separate token.

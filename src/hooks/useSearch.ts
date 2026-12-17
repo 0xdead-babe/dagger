@@ -13,34 +13,48 @@ export const useSearch = (
   const [resultIds, setResultIds] = useState<string[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [ready, setReady] = useState(false);
+  const [workerUnavailable, setWorkerUnavailable] = useState(false);
   const workerRef = useRef<Worker | null>(null);
   const requestIdRef = useRef(0);
   const snapshotRef = useRef<Map<string, string>>(new Map());
   const filterTagIdsKey = JSON.stringify(filterTagIds);
-  const hasSearch = searchTerm.trim().length > 0 || filterRead !== undefined || filterTagIds.length > 0;
+  const hasSearch = allBookmarks.length > 0 && (searchTerm.trim().length > 0 || filterRead !== undefined || filterTagIds.length > 0);
 
   useEffect(() => {
-    const worker = new Worker(new URL("../workers/searchWorker.ts", import.meta.url), { type: "module" });
+    let worker: Worker;
+    try { worker = new Worker(new URL("../workers/searchWorker.ts", import.meta.url), { type: "module" }); }
+    catch {
+      // Worker creation can be unavailable in restricted browser contexts.
+      queueMicrotask(() => setWorkerUnavailable(true));
+      return;
+    }
+    const startupTimer = setTimeout(() => setWorkerUnavailable(true), 4000);
     workerRef.current = worker;
     worker.onmessage = (event: MessageEvent<WorkerOutgoingMessage>) => {
       const message = event.data;
       if (message.type === "READY") {
+        clearTimeout(startupTimer);
+        setWorkerUnavailable(false);
         setReady(true);
       } else if (message.type === "SEARCH_RESULTS" && message.payload.requestId === requestIdRef.current) {
         setResultIds(message.payload.ids);
         setIsSearching(false);
       } else if (message.type === "ERROR") {
         console.error("Search worker error:", message.payload.message);
+        setWorkerUnavailable(true);
         setIsSearching(false);
       }
     };
     worker.onerror = (error) => {
       console.error("Search worker crashed:", error);
+      clearTimeout(startupTimer);
+      setWorkerUnavailable(true);
       setIsSearching(false);
     };
     const requestId = requestIdRef;
     const snapshot = snapshotRef;
     return () => {
+      clearTimeout(startupTimer);
       requestId.current++;
       worker.terminate();
       workerRef.current = null;
@@ -49,7 +63,7 @@ export const useSearch = (
   }, []);
 
   useEffect(() => {
-    if (!ready || !workerRef.current) return;
+    if (!ready || workerUnavailable || !workerRef.current) return;
     const worker = workerRef.current;
     const next = new Map<string, string>();
     const initial = snapshotRef.current.size === 0;
@@ -66,10 +80,10 @@ export const useSearch = (
     }
     snapshotRef.current = next;
 
-  }, [ready, allBookmarks]);
+  }, [ready, workerUnavailable, allBookmarks]);
 
   useEffect(() => {
-    if (!ready || !workerRef.current) return;
+    if (!ready || workerUnavailable || !workerRef.current) return;
     const worker = workerRef.current;
     const requestId = ++requestIdRef.current;
     if (!hasSearch) return;
@@ -82,13 +96,21 @@ export const useSearch = (
       } satisfies WorkerIncomingMessage);
     }, searchTerm.trim() ? 150 : 0);
     return () => clearTimeout(timeout);
-  }, [ready, allBookmarks, searchTerm, filterRead, filterTagIdsKey, hasSearch]);
+  }, [ready, workerUnavailable, allBookmarks, searchTerm, filterRead, filterTagIdsKey, hasSearch]);
 
   const byId = useMemo(() => new Map(allBookmarks.map(bookmark => [bookmark.id, bookmark])), [allBookmarks]);
   const results = useMemo(() => {
     if (!hasSearch) return allBookmarks;
+    if (workerUnavailable) {
+      const query = searchTerm.trim().toLowerCase();
+      const tags: string[] = JSON.parse(filterTagIdsKey);
+      return allBookmarks.filter(bookmark =>
+        (filterRead === undefined || Boolean(bookmark.read) === filterRead) &&
+        tags.every(id => bookmark.tagIds?.includes(id)) &&
+        (!query || [bookmark.title, bookmark.url, bookmark.description].some(field => field?.toLowerCase().includes(query))));
+    }
     return resultIds.map((id) => byId.get(id)).filter((bookmark): bookmark is Bookmark => bookmark !== undefined);
-  }, [allBookmarks, resultIds, hasSearch, byId]);
+  }, [allBookmarks, resultIds, hasSearch, byId, workerUnavailable, searchTerm, filterRead, filterTagIdsKey]);
 
-  return { results, isSearching: hasSearch && (!ready || isSearching) };
+  return { results, isSearching: hasSearch && !workerUnavailable && (!ready || isSearching) };
 };

@@ -132,16 +132,18 @@ chrome.runtime.onMessage.addListener((request: { type: string; payload?: unknown
   }
   if (request.type === "MCP_CONNECT") {
     const payload = request.payload as { url?: unknown; token?: unknown } | undefined;
-    sendResponse({ success: connectWebSocket(payload?.url, payload?.token) });
-    return;
+    ++manualConnectionRevision;
+    void connectWebSocket(payload?.url, payload?.token).then(sendResponse);
+    return true;
   }
   if (request.type === "MCP_DISCONNECT") {
+    ++manualConnectionRevision;
     connectionError = '';
     killConnection();
     mirrorController.setConfigured(false);
-    if (chrome.storage?.local) void chrome.storage.local.remove(PROXY_CONFIG_KEY);
-    sendResponse({ success: true });
-    return;
+    void chrome.storage.local.remove(PROXY_CONFIG_KEY).then(() => sendResponse({ success: true }))
+      .catch(() => sendResponse({ success: false, error: 'Disconnected, but could not clear the saved connection.' }));
+    return true;
   }
   if (request.type === "MCP_STATUS") {
     sendResponse({ state: connectionState, error: connectionError, url: mcpUrl });
@@ -181,6 +183,9 @@ chrome.runtime.onMessage.addListener((request: { type: string; payload?: unknown
   }
 });
 
+type ConnectResult = { success: boolean; error?: string };
+let completeHandshake: ((result: ConnectResult) => void) | null = null;
+let manualConnectionRevision = 0;
 let ws: WebSocket | null = null;
 const PROXY_CONFIG_KEY = 'dagger:proxy-config';
 let mcpUrl = '';
@@ -236,7 +241,13 @@ function publishMcpState() {
   chrome.runtime.sendMessage({ type: 'MCP_STATE_CHANGED', payload: { state: connectionState, error: connectionError, url: mcpUrl } }).catch(() => {});
 }
 
+function settleHandshake(result: ConnectResult) {
+  completeHandshake?.(result);
+  completeHandshake = null;
+}
+
 function killConnection() {
+  settleHandshake({ success: false, error: connectionError || 'Connection attempt canceled.' });
   if (handshakeTimer) clearTimeout(handshakeTimer);
   handshakeTimer = null;
   if (ws) {
@@ -250,12 +261,12 @@ function killConnection() {
   publishMcpState();
 }
 
-function connectWebSocket(url: unknown, token: unknown): boolean {
+async function connectWebSocket(url: unknown, token: unknown): Promise<ConnectResult> {
   killConnection();
   if (typeof url !== 'string' || typeof token !== 'string' || token.length < 16) {
     connectionError = 'Enter a valid proxy URL and pairing token';
     publishMcpState();
-    return false;
+    return { success: false, error: connectionError };
   }
   let socketUrl = url;
   try {
@@ -270,7 +281,7 @@ function connectWebSocket(url: unknown, token: unknown): boolean {
   } catch (error) {
     connectionError = error instanceof Error ? error.message : 'Invalid proxy URL';
     publishMcpState();
-    return false;
+    return { success: false, error: connectionError };
   }
   mcpUrl = url;
   reconnectToken = token;
@@ -278,19 +289,26 @@ function connectWebSocket(url: unknown, token: unknown): boolean {
   connectionError = '';
   publishMcpState();
 
+  const handshake = new Promise<ConnectResult>(resolve => { completeHandshake = resolve; });
   try {
     const socket = new WebSocket(socketUrl);
     ws = socket;
 
     handshakeTimer = setTimeout(() => {
       if (ws === socket && connectionState === 'connecting') {
-        connectionError = 'Handshake timeout. Is this a valid Dagger MCP Proxy?';
+        connectionError = 'Timed out opening the local proxy. Check the address and allow local device access if your browser prompts.';
         killConnection();
       }
-    }, 5000);
+    }, 30_000);
 
     socket.onopen = () => {
       if (ws !== socket) return;
+      if (handshakeTimer) clearTimeout(handshakeTimer);
+      handshakeTimer = setTimeout(() => {
+        if (ws !== socket || connectionState !== 'connecting') return;
+        connectionError = 'The listener did not answer the Dagger handshake. Check the proxy URL and port.';
+        killConnection();
+      }, 5000);
       console.log("[MCP Bridge] Connected to proxy server, sending handshake");
       socket.send(JSON.stringify({ type: 'handshake', client: 'dagger-extension', token }));
     };
@@ -302,7 +320,7 @@ function connectWebSocket(url: unknown, token: unknown): boolean {
         if (data.type === 'handshake_error') {
           if (handshakeTimer) clearTimeout(handshakeTimer);
           handshakeTimer = null;
-          connectionError = typeof data.error === 'string' ? data.error : 'Handshake failed';
+          connectionError = /token/i.test(String(data.error)) ? 'Pairing token rejected. Enter the token used by the installed proxy, or copy this token and rerun scripts/install-user-service.sh.' : String(data.error || 'Handshake failed.');
           killConnection();
           return;
         }
@@ -310,6 +328,7 @@ function connectWebSocket(url: unknown, token: unknown): boolean {
           if (handshakeTimer) clearTimeout(handshakeTimer);
           handshakeTimer = null;
           connectionState = 'connected';
+          settleHandshake({ success: true });
           toolAccess = data.access === 'read' || data.access === 'write' ? data.access : 'off';
           mirrorController.setConfigured(true);
           publishMcpState();
@@ -361,14 +380,15 @@ function connectWebSocket(url: unknown, token: unknown): boolean {
       }
     };
 
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       if (ws !== socket) return;
       if (handshakeTimer) clearTimeout(handshakeTimer);
       handshakeTimer = null;
       if (connectionState !== 'disconnected') {
         console.log("[MCP Bridge] Disconnected from proxy server");
         connectionState = 'disconnected';
-        connectionError = connectionError || 'Connection closed by server';
+        connectionError = connectionError || (event.reason === 'Extension already connected' ? 'Another Dagger extension is connected. Disconnect it before pairing this profile.' : event.reason || 'The proxy closed the connection.');
+        settleHandshake({ success: false, error: connectionError });
         rejectMirrorPending(connectionError);
         mirrorController.onDisconnected(connectionError);
         publishMcpState();
@@ -379,19 +399,21 @@ function connectWebSocket(url: unknown, token: unknown): boolean {
     socket.onerror = (err) => {
       if (ws !== socket) return;
       console.error("[MCP Bridge] WebSocket error", err);
-      connectionError = 'WebSocket connection failed';
+      connectionError = `Could not reach ${socketUrl}. Check the service and port, and allow access to local apps if your browser prompts.`;
     };
   } catch (err) {
     connectionError = err instanceof Error ? err.message : 'Error creating WebSocket';
     killConnection();
-    return false;
+    return { success: false, error: connectionError };
   }
-  return true;
+  return handshake;
 }
 
 function reconnectFromStorage(): void {
   if (!chrome.storage?.local) return;
+  const revision = manualConnectionRevision;
   void chrome.storage.local.get(PROXY_CONFIG_KEY).then((stored) => {
+    if (revision !== manualConnectionRevision || connectionState !== 'disconnected') return;
     const config = stored[PROXY_CONFIG_KEY] as { url?: unknown; token?: unknown } | undefined;
     mirrorController.setConfigured(Boolean(config?.url && config?.token));
     if (config?.url && config?.token && connectionState === 'disconnected') connectWebSocket(config.url, config.token);

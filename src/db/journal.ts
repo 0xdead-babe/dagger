@@ -10,7 +10,12 @@ export interface LibraryChange {
   before: Row | null;
   after: Row | null;
 }
-export interface MirrorBase { id: "base"; path: string; checksum: string }
+export interface MirrorBase {
+  id: "base";
+  path: string;
+  checksum: string;
+  pendingWrite?: { path: string; checksum: string; through: number };
+}
 export const trackedWrites = new WeakSet<IDBTransaction>();
 
 // The change record and its domain write share the same native transaction.

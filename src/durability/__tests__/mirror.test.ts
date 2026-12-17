@@ -18,11 +18,15 @@ let directory: string;
 let store: MirrorStore;
 let storage: Map<string, unknown>;
 
-function controller() {
+function controller({ loseWriteResponse = false } = {}) {
   const request = async (action: string, fields: Record<string, unknown> = {}) => {
     if (action === "status") return store.status();
     if (action === "read") return store.readSnapshot();
-    if (action === "put") return store.put(fields.data as MirrorData, fields.expectedChecksum as string | null, fields.checksum as string);
+    if (action === "put") {
+      const status = await store.put(fields.data as MirrorData, fields.expectedChecksum as string | null, fields.checksum as string);
+      if (loseWriteResponse) throw new Error("Worker stopped before acknowledgement");
+      return status;
+    }
     if (action === "archive") return store.archive(fields.data as MirrorData, fields.checksum as string);
     throw new Error(`Unexpected request: ${action}`);
   };
@@ -61,6 +65,16 @@ describe("browser disk mirror", () => {
     expect(mirror.getView().state).toBe("healthy");
     expect(await db.bookmarks.get("disk")).toMatchObject({ title: "Disk" });
     expect((await store.status()).checksum).toBe(checksum);
+  });
+
+  it("restores into a new profile after a database initialization notification", async () => {
+    await store.put(diskData, null, await mirrorChecksum(diskData));
+    const mirror = controller();
+    await mirror.onMutation();
+    mirror.onConnected();
+    await mirror.schedule();
+    expect(mirror.getView().state).toBe("healthy");
+    expect(await db.bookmarks.get("disk")).toMatchObject({ title: "Disk" });
   });
 
   it("flags different nonempty browser data without overwriting disk", async () => {
@@ -149,6 +163,26 @@ it("replays committed intent after restart even if the dirty notification never 
   await restarted.schedule();
   expect(restarted.getView().state).toBe("healthy");
   expect((await store.readSnapshot())?.data.bookmarks[0].title).toBe("Committed before shutdown");
+  expect(await db.changes.count()).toBe(0);
+});
+
+it("preserves a later edit when the worker misses the acknowledgement of its first disk write", async () => {
+  const first = controller({ loseWriteResponse: true });
+  first.onConnected();
+  await first.schedule();
+  expect(first.getView().state).toBe("empty");
+  const { addBookmark } = await import("../../db/bookmarks");
+  const id = await addBookmark({ url: "https://example.org", title: "First save", tagIds: [] });
+  await first.schedule();
+  expect(first.getView().state).toBe("error");
+  expect((await store.readSnapshot())?.data.bookmarks[0].title).toBe("First save");
+  first.onDisconnected("worker stopped");
+  await updateBookmark(id, { title: "Later edit" });
+  const restarted = controller();
+  restarted.onConnected();
+  await restarted.schedule();
+  expect(restarted.getView().state).toBe("healthy");
+  expect((await store.readSnapshot())?.data.bookmarks[0].title).toBe("Later edit");
   expect(await db.changes.count()).toBe(0);
 });
 

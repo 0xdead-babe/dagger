@@ -9,13 +9,17 @@ export function useMirrorStatus(): MirrorView {
   useEffect(() => {
     if (typeof chrome === "undefined" || !chrome.runtime?.id) return;
     let active = true;
-    void chrome.runtime.sendMessage({ type: "MIRROR_STATUS" }).then((response: MirrorView) => {
-      if (active && response?.state) setStatus(response);
-    }).catch(() => {});
+    let receivedEvent = false;
     const listener = (message: { type?: string; payload?: MirrorView }) => {
-      if (message.type === "MIRROR_STATE_CHANGED" && message.payload) setStatus(message.payload);
+      if (message.type === "MIRROR_STATE_CHANGED" && message.payload) {
+        receivedEvent = true;
+        setStatus(message.payload);
+      }
     };
     chrome.runtime.onMessage.addListener(listener);
+    void chrome.runtime.sendMessage({ type: "MIRROR_STATUS" }).then((response: MirrorView) => {
+      if (active && !receivedEvent && response?.state) setStatus(response);
+    }).catch(() => {});
     return () => { active = false; chrome.runtime.onMessage.removeListener(listener); };
   }, []);
 

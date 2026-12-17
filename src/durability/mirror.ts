@@ -37,9 +37,17 @@ async function readSnapshot(): Promise<MirrorData> {
   });
 }
 
-async function readCheckpoint() {
+async function readCheckpoint(disk?: DiskStatus) {
   return db.transaction("rw", db.tables, async () => {
-    const [local, changes, base] = await Promise.all([readSnapshot(), db.changes.toArray(), db.mirrorBase.get("base")]);
+    let base = await db.mirrorBase.get("base");
+    const pending = base?.pendingWrite;
+    // The proxy can finish a write just before the worker stops. A verified
+    // match acknowledges only the edits included in that particular write.
+    if (pending && disk?.path === pending.path && disk.checksum === pending.checksum) {
+      await acknowledge(pending.path, pending.checksum, pending.through);
+      base = await db.mirrorBase.get("base");
+    }
+    const [local, changes] = await Promise.all([readSnapshot(), db.changes.toArray()]);
     // Enrol the library before releasing the snapshot transaction. An edit
     // arriving during the first disk write must also be recoverable on restart.
     if (!base) await db.mirrorBase.put({ id: "base", path: "", checksum: "" });
@@ -193,18 +201,31 @@ export class MirrorController {
     return data;
   }
 
+  private async writeSnapshot(disk: DiskStatus, data: MirrorData, checksum: string, through: number) {
+    const recorded = await db.mirrorBase.update("base", { pendingWrite: { path: disk.path, checksum, through } });
+    if (!recorded) throw new Error("Could not record the pending disk write.");
+    const result = await this.request("put", { data, checksum, expectedChecksum: disk.checksum }) as DiskStatus;
+    if (result.path !== disk.path || result.checksum !== checksum || result.error) {
+      throw new Error(result.error || "Disk did not confirm the snapshot path and checksum.");
+    }
+    return result;
+  }
+
   private async reconcile(): Promise<void> {
     this.setView({ state: "checking", error: null });
     const disk = await this.fetchStatus();
     const generation = this.mutationGeneration;
-    const { local, changes, base } = await readCheckpoint();
+    const { local, changes, base } = await readCheckpoint(disk);
     const localChecksum = await mirrorChecksum(local);
     const state = await this.saved();
     this.setView({ localChecksum, lastFlushAt: state.lastFlushAt });
+    // Opening a fresh IndexedDB can broadcast a table mutation. Until there
+    // is a synced baseline, only journal entries identify pending mirror edits.
+    const hasBaseline = Boolean(base?.checksum || state.lastSyncedChecksum);
     let decision = decideReconciliation({
       localChecksum, localCount: mirrorRecordCount(local), diskChecksum: disk.checksum,
       diskCount: disk.recordCount, lastSyncedChecksum: base?.path === disk.path ? base.checksum : state.diskPath === disk.path ? state.lastSyncedChecksum : null,
-      pendingDirty: changes.length > 0 || state.pendingDirty || this.unsavedMutation,
+      pendingDirty: changes.length > 0 || (hasBaseline && (state.pendingDirty || this.unsavedMutation)),
     });
     if (decision === "write" && disk.checksum && (
       base?.path !== disk.path || base.checksum !== disk.checksum ||
@@ -227,11 +248,7 @@ export class MirrorController {
       finally { this.suppressMutations = false; }
     }
     if (decision === "write") {
-      const result = await this.request("put", {
-        data: local, checksum: localChecksum, expectedChecksum: disk.checksum,
-      }) as DiskStatus;
-      if (result.checksum !== localChecksum || result.error) throw new Error(result.error || "Disk did not confirm the snapshot checksum.");
-      this.disk = result;
+      this.disk = await this.writeSnapshot(disk, local, localChecksum, changes.at(-1)?.seq ?? 0);
     }
     const syncedChecksum = decision === "restore" ? disk.checksum! : localChecksum;
     await acknowledge(disk.path, syncedChecksum, changes.at(-1)?.seq ?? 0);
@@ -272,11 +289,10 @@ export class MirrorController {
       if (!this.connected) throw new Error("Proxy is disconnected.");
       if (this.running) await this.running;
       const status = await this.fetchStatus();
-      const { local: data, changes } = await readCheckpoint();
+      const { local: data, changes } = await readCheckpoint(status);
       const checksum = await mirrorChecksum(data);
       const generation = this.mutationGeneration;
-      const result = await this.request("put", { data, checksum, expectedChecksum: status.checksum }) as DiskStatus;
-      if (result.checksum !== checksum) throw new Error("Disk did not confirm the new checksum.");
+      const result = await this.writeSnapshot(status, data, checksum, changes.at(-1)?.seq ?? 0);
       await acknowledge(status.path, checksum, changes.at(-1)?.seq ?? 0);
       const latestChecksum = await mirrorChecksum(await readSnapshot());
       const dirtyAgain = generation !== this.mutationGeneration || latestChecksum !== checksum;

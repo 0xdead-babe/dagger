@@ -52,6 +52,9 @@
   .soft-btn:disabled {
     @apply opacity-55 cursor-not-allowed;
   }
+  .settings-btn {
+    @apply min-h-[42px] leading-5;
+  }
   .field-label {
     @apply mb-1.5 block text-[12px] font-semibold tracking-[0.01em] text-text-primary;
   }

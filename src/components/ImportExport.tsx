@@ -3,8 +3,9 @@ import { importBackup, importBrowserBookmarks } from "./importExportData";
 import { db } from "../db/client";
 import { browserHtml, previewBrowserImport } from "./browserMigration";
 import { BACKUP_LIMIT_BYTES } from "../durability/snapshot";
-import { downloadFile, downloadBackup } from "@/recovery/backup";
+import { downloadFile, downloadBackup, downloadRepairCopy } from "@/recovery/backup";
 import { RecoveryCenter } from "@/recovery/RecoveryCenter";
+import { useBackupReminder } from "@/recovery/useBackupReminder";
 import { Download, Upload, AlertCircle, CheckCircle, Compass, Copy, Check } from "lucide-react";
 
 function getOrCreateMcpToken(): string {
@@ -30,6 +31,7 @@ function readMcpHistory(): string[] {
 }
 
 function ImportExport() {
+  const reminder = useBackupReminder();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const fileMode = useRef<"merge" | "restore">("restore");
   const importInProgress = useRef(false);
@@ -45,49 +47,64 @@ function ImportExport() {
   const [mcpToken, setMcpToken] = useState(getOrCreateMcpToken);
   const [copied, setCopied] = useState(false);
 
+  const inExtension = typeof chrome !== "undefined" && Boolean(chrome.runtime?.id);
   useEffect(() => {
-    if (typeof chrome !== "undefined" && chrome.runtime?.id) {
-      chrome.runtime.sendMessage({ type: "MCP_STATUS" }, (res) => {
-        if (res) {
-          setMcpStatus(res.state);
-          setMcpError(res.error);
-          if (res.url) setMcpUrl(res.url);
-        }
-      });
+    if (!inExtension) return;
+    let active = true;
+    let receivedEvent = false;
+    type Status = { state: string; error?: string; url?: string };
+    function apply(status: Status) {
+      setMcpStatus(status.state);
+      setMcpError(status.error || "");
+      if (status.url) setMcpUrl(status.url);
+    }
+    const listener = (msg: { type?: string; payload?: Status }) => {
+      if (msg?.type === "MCP_STATE_CHANGED" && msg.payload) {
+        receivedEvent = true;
+        apply(msg.payload);
+      }
+    };
+    chrome.runtime.onMessage.addListener(listener);
+    void chrome.runtime.sendMessage({ type: "MCP_STATUS" }).then(res => {
+      if (active && !receivedEvent && res?.state) apply(res);
+    }).catch(() => {
+      if (active && !receivedEvent) setMcpError("The extension worker is unavailable. Reload Dagger on the browser’s extensions page.");
+    });
+    return () => { active = false; chrome.runtime.onMessage.removeListener(listener); };
+  }, [inExtension]);
 
-      const listener = (msg: { type?: string; payload?: { state: string; error?: string; url?: string } }) => {
-        if (msg?.type === "MCP_STATE_CHANGED" && msg.payload) {
-          setMcpStatus(msg.payload.state);
-          setMcpError(msg.payload.error || "");
-          if (msg.payload.url) setMcpUrl(msg.payload.url);
-        }
-      };
-      chrome.runtime.onMessage.addListener(listener);
-      return () => chrome.runtime.onMessage.removeListener(listener);
+  async function handleConnect() {
+    const url = mcpUrl.trim();
+    const token = mcpToken.trim();
+    if (!url || !token || !inExtension) return;
+    setMcpStatus("connecting");
+    setMcpError("");
+    try {
+      const result = await chrome.runtime.sendMessage({ type: "MCP_CONNECT", payload: { url, token } });
+      if (result?.success !== true) throw new Error(result?.error || "The extension worker did not confirm pairing. Reload Dagger and retry.");
+      setMcpStatus("connected");
+      setMcpToken(token);
+      const history = [url, ...mcpHistory.filter(previous => previous !== url)].slice(0, 5);
+      setMcpHistory(history);
+      try {
+        localStorage.setItem("mcp-token", token);
+        localStorage.setItem("mcp-history", JSON.stringify(history));
+      } catch { /* The worker also persists the authenticated connection. */ }
+    } catch (error) {
+      setMcpStatus("disconnected");
+      setMcpError(error instanceof Error ? error.message : "Proxy pairing failed.");
     }
-  }, []);
+  }
 
-  const handleConnect = () => {
-    if (!mcpUrl) return;
-    if (!mcpToken) {
-      setMcpError("Pairing token is unavailable. Check browser storage permissions.");
-      return;
-    }
-    if (typeof chrome === "undefined" || !chrome.runtime?.id) {
-      setMcpError("Not running in extension context.");
-      return;
-    }
-    const newHistory = [mcpUrl, ...mcpHistory.filter(url => url !== mcpUrl)].slice(0, 5);
-    setMcpHistory(newHistory);
-    try { localStorage.setItem('mcp-history', JSON.stringify(newHistory)); } catch { /* ignore */ }
-    chrome.runtime.sendMessage({ type: "MCP_CONNECT", payload: { url: mcpUrl, token: mcpToken } });
-  };
-
-  const handleDisconnect = () => {
-    if (typeof chrome !== "undefined" && chrome.runtime?.id) {
-      chrome.runtime.sendMessage({ type: "MCP_DISCONNECT" });
-    }
-  };
+  async function handleDisconnect() {
+    if (!inExtension) return;
+    try {
+      const result = await chrome.runtime.sendMessage({ type: "MCP_DISCONNECT" });
+      if (result?.success !== true) throw new Error(result?.error || "The extension worker did not confirm disconnection.");
+      setMcpStatus("disconnected");
+      setMcpError("");
+    } catch (error) { setMcpError(error instanceof Error ? error.message : "Could not disconnect."); }
+  }
 
   const handleRegenerateToken = () => {
     try {
@@ -171,17 +188,25 @@ function ImportExport() {
     finally { importInProgress.current = false; setIsImporting(false); }
   }
 
-  const handleExport = async () => {
+  async function requestDownload(download: () => Promise<void>, label: string) {
     try {
-      await downloadBackup();
-      setImportStatus({ message: "Backup download requested. Check your Downloads folder.", type: "success" });
+      await download();
+      setImportStatus({ message: `${label} download requested. Check your Downloads folder.`, type: "success" });
     } catch (error) {
-      setImportStatus({
-        message: `Export failed: ${error instanceof Error ? error.message : "Unknown error"}`,
-        type: "error",
-      });
+      setImportStatus({ message: error instanceof Error ? error.message : "Could not start the download.", type: "error" });
     }
-  };
+  }
+
+  async function exportBrowserHtml() {
+    const html = await db.transaction("r", db.bookmarks, db.tags, async () =>
+      browserHtml(await db.bookmarks.toArray(), await db.tags.toArray()));
+    downloadFile(new Blob([html], { type: "text/html" }), "dagger-bookmarks.html");
+  }
+
+  function chooseBackupFile(mode: "restore" | "merge") {
+    fileMode.current = mode;
+    fileInputRef.current?.click();
+  }
 
   const handleImportFileChange = async (
     event: React.ChangeEvent<HTMLInputElement>,
@@ -213,90 +238,75 @@ function ImportExport() {
   };
 
   return (
-    <div className="flex flex-col max-w-4xl px-2 py-4 pb-12 w-full mx-auto">
-
-      <RecoveryCenter />
-
-      {/* Data Section */}
-      <div className="mb-10">
-        <div className="flex items-center gap-2 mb-4">
-          <span className="text-[11px] font-semibold tracking-[0.09em] uppercase text-[#6E6455]">Data</span>
-        </div>
-
-        <div className="flex flex-col md:flex-row gap-4">
-          {/* Browser Import Card */}
-          <div className="flex-1 bg-[#1D1912] border border-[#2A241C] rounded-[10px] p-5 flex flex-col">
-            <div className="text-[13.5px] font-semibold text-text-primary mb-2">Browser Import</div>
-            <div className="text-[12px] text-[#9C9184] leading-relaxed mb-4 flex-1">
-              Preview native bookmarks and folders before importing. Folder membership and order are preserved for HTML export.
+    <div className="mx-auto flex w-full max-w-4xl flex-col gap-8 px-2 pb-12 pt-4">
+      <section aria-labelledby="settings-data-heading" className="space-y-4">
+        <h2 id="settings-data-heading" className="text-[18px] font-semibold text-text-primary">Data</h2>
+        <div className="grid gap-4 md:grid-cols-2">
+          <div className="card space-y-4 p-4">
+            <div>
+              <h3 className="text-[13px] font-semibold text-text-primary">Dagger backups</h3>
+              <p className="mt-1 text-xs leading-relaxed text-text-secondary">Save a JSON copy of your bookmarks, tags, and Trash.</p>
             </div>
-            <button
-              onClick={handleBrowserImport}
-              disabled={isImporting}
-              className="bg-[#201B14] border border-[#322B22] text-[#EFE7DA] rounded-[7px] px-3 py-2 text-[12px] font-medium inline-flex items-center gap-2 w-fit hover:border-accent/50 transition-colors"
-            >
-              <Compass size={14} className="text-accent" />
-              Import from Browser
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className="add-btn settings-btn" disabled={isImporting}
+                onClick={() => void requestDownload(downloadBackup, "Full backup")}>
+                <Download size={14} aria-hidden="true" /> Download full backup
+              </button>
+            </div>
+            <div className="space-y-2 border-t border-border pt-4">
+              <p className="text-xs leading-relaxed text-text-secondary">Restore a backup into an empty library, or merge active bookmarks into this library and skip duplicate URLs.</p>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" className="soft-btn settings-btn" disabled={isImporting} onClick={() => chooseBackupFile("restore")}>
+                  <Upload size={14} aria-hidden="true" /> Restore backup
+                </button>
+                <button type="button" className="soft-btn settings-btn" disabled={isImporting} onClick={() => chooseBackupFile("merge")}>Merge bookmarks</button>
+              </div>
+              <input type="file" accept=".json,.previous" ref={fileInputRef} onChange={handleImportFileChange} className="hidden" />
+            </div>
+            <p className="text-[11.5px] text-text-muted">
+              {reminder.lastExportRequestedAt === null ? "No backup download requested yet." : `Last backup download requested ${new Date(reminder.lastExportRequestedAt).toLocaleString()}.`}
+            </p>
+            <details className="border-t border-border pt-3 text-xs text-text-secondary">
+              <summary className="cursor-pointer">Export original records for repair</summary>
+              <div className="mt-2 space-y-2">
+                <p className="leading-relaxed">Use this if validation or the 50 MiB limit blocks a full backup.</p>
+                <button type="button" className="soft-btn settings-btn" disabled={isImporting}
+                  onClick={() => void requestDownload(downloadRepairCopy, "Original records")}>Download original records</button>
+              </div>
+            </details>
           </div>
 
-          {/* Export Data Card */}
-          <div className="flex-1 bg-[#1D1912] border border-[#2A241C] rounded-[10px] p-5 flex flex-col">
-            <div className="text-[13.5px] font-semibold text-text-primary mb-2">Export Data</div>
-            <div className="text-[12px] text-[#9C9184] leading-relaxed mb-4 flex-1">
-              Full backups preserve bookmarks, tags, and Trash up to 50 MiB. Browser HTML preserves active links and imported folders.
+          <div className="card space-y-4 p-4">
+            <div>
+              <h3 className="text-[13px] font-semibold text-text-primary">Browser bookmarks</h3>
+              <p className="mt-1 text-xs leading-relaxed text-text-secondary">Preview and import bookmarks and folders from this browser.</p>
             </div>
-            <button
-              onClick={handleExport}
-              className="bg-[#201B14] border border-[#322B22] text-[#EFE7DA] rounded-[7px] px-3 py-2 text-[12px] font-medium inline-flex items-center gap-2 w-fit hover:border-accent/50 transition-colors"
-            >
-              <Download size={14} className="text-accent" />
-              Download full backup
+            <button type="button" className="soft-btn settings-btn" disabled={isImporting} onClick={handleBrowserImport}>
+              <Compass size={14} aria-hidden="true" /> Import from browser
             </button>
-            <button className="soft-btn" onClick={async () => {
-              try {
-                const html = await db.transaction("r", db.bookmarks, db.tags, async () => browserHtml(await db.bookmarks.toArray(), await db.tags.toArray()));
-                downloadFile(new Blob([html], { type: "text/html" }), "dagger-bookmarks.html");
-              } catch (cause) { setImportStatus({ message: String(cause), type: "error" }); }
-            }}>Export browser HTML</button>
-          </div>
-
-          {/* Import Data Card */}
-          <div className="flex-1 bg-[#1D1912] border border-[#2A241C] rounded-[10px] p-5 flex flex-col">
-            <div className="text-[13.5px] font-semibold text-text-primary mb-2">Import Data</div>
-            <div className="text-[12px] text-[#9C9184] leading-relaxed mb-4 flex-1">
-              Restore all records into an empty library. Merge adds active bookmarks and tags, skipping duplicate URLs and Trash.
+            <div className="space-y-2 border-t border-border pt-4">
+              <p className="text-xs leading-relaxed text-text-secondary">Export active links and their original browser folders as an HTML file for another browser.</p>
+              <button type="button" className="soft-btn settings-btn" disabled={isImporting}
+                onClick={() => void requestDownload(exportBrowserHtml, "Browser HTML")}>
+                <Download size={14} aria-hidden="true" /> Export browser HTML
+              </button>
             </div>
-            <button
-              onClick={() => { fileMode.current = "restore"; fileInputRef.current?.click(); }}
-              disabled={isImporting}
-              className="bg-[#201B14] border border-[#322B22] text-[#EFE7DA] rounded-[7px] px-3 py-2 text-[12px] font-medium inline-flex items-center gap-2 w-fit hover:border-accent/50 transition-colors"
-            >
-              <Upload size={14} className="text-accent" />
-              Restore backup
-            </button>
-            <button className="soft-btn" disabled={isImporting} onClick={() => { fileMode.current = "merge"; fileInputRef.current?.click(); }}>Merge bookmarks</button>
-            <input
-              type="file"
-              accept=".json,.previous"
-              ref={fileInputRef}
-              onChange={handleImportFileChange}
-              className="hidden"
-            />
           </div>
         </div>
 
-        {pendingBrowserImport && <div className="card mt-4 space-y-2 p-4 text-sm" aria-label="Browser import preview">
+        {pendingBrowserImport && <div className="card space-y-3 p-4 text-sm" aria-label="Browser import preview">
           <p>{pendingBrowserImport.summary}</p>
           {!!pendingBrowserImport.skipped.length && <details>
             <summary>{pendingBrowserImport.skipped.length} items will be skipped</summary>
             <pre className="max-h-40 overflow-auto whitespace-pre-wrap">{pendingBrowserImport.skipped.join("\n")}</pre>
           </details>}
-          <button type="button" className="add-btn" disabled={isImporting} onClick={confirmBrowserImport}>Confirm import</button>
-          <button type="button" className="soft-btn" disabled={isImporting} onClick={() => setPendingBrowserImport(null)}>Cancel</button>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="add-btn settings-btn" disabled={isImporting} onClick={confirmBrowserImport}>Confirm import</button>
+            <button type="button" className="soft-btn settings-btn" disabled={isImporting} onClick={() => setPendingBrowserImport(null)}>Cancel</button>
+          </div>
         </div>}
         {importStatus.message && (
-          <div className="mt-4 flex items-center gap-3 bg-[#181510] border border-[#2A241C] rounded-[9px] p-4 text-[12px] shadow-sm w-full">
+          <div role={importStatus.type === "error" ? "alert" : "status"} className="card flex w-full items-center gap-3 p-4 text-xs">
             {importStatus.type === "success" && <CheckCircle className="h-5 w-5 text-green-400" />}
             {importStatus.type === "error" && <AlertCircle className="h-5 w-5 text-red-400" />}
             <span
@@ -310,37 +320,29 @@ function ImportExport() {
             </span>
           </div>
         )}
-      </div>
+      </section>
 
-      {/* AI Integrations Section */}
-      <div>
-        <div className="flex items-center gap-2.5 mb-4">
-          <span className="text-[11px] font-semibold tracking-[0.09em] uppercase text-[#6E6455]">AI Integrations</span>
-          <span className="text-[9.5px] font-bold tracking-[0.05em] uppercase text-[#F0A57C] bg-[#3A2317] px-2 py-0.5 rounded-full">Beta</span>
-        </div>
+      <RecoveryCenter />
 
-        <div className="bg-[#1D1912] border border-[#2A241C] rounded-[10px] p-6">
-          <div className="flex items-center justify-between mb-1.5">
-            <div className="flex items-center gap-2.5">
-              <span className="text-accent font-mono font-bold text-[15px]">&gt;_</span>
-              <span className="text-[14.5px] font-semibold text-text-primary">MCP Integration</span>
-            </div>
-          </div>
-
-          <div className="text-[12px] text-[#9C9184] leading-[1.6] mt-2 mb-5 max-w-2xl">
+      <section aria-labelledby="settings-integrations-heading" className="space-y-4">
+        <h2 id="settings-integrations-heading" className="text-[18px] font-semibold text-text-primary">Integrations</h2>
+        <div className="card p-4">
+          <h3 className="text-[13px] font-semibold text-text-primary">MCP Integration</h3>
+          <p className="mt-1 mb-4 max-w-2xl text-xs leading-relaxed text-text-secondary">
             Connect for automatic disk backups. AI access is disabled by default and requires a separate client credential and access grant on the proxy.
-          </div>
+          </p>
 
-          <div className="bg-[#181510] border border-[#2A241C] rounded-[9px] p-4.5 px-5 py-4">
-            <div className="flex items-end gap-2.5 mb-0">
-              <div className="flex-1">
-                <label className="block text-[10px] font-semibold tracking-[0.07em] uppercase text-[#6E6455] mb-1.5">Proxy URL</label>
+          <div className="rounded-[9px] border border-border bg-surface p-4">
+            <div className="flex flex-wrap items-end gap-3">
+              <div className="min-w-[12rem] flex-1">
+                <label htmlFor="proxy-url" className="block text-[10px] font-semibold tracking-[0.07em] uppercase text-[#6E6455] mb-1.5">Proxy URL</label>
                 <input
                   type="text"
+                  id="proxy-url"
                   value={mcpUrl}
                   onChange={(e) => setMcpUrl(e.target.value)}
                   disabled={mcpStatus === 'connected' || mcpStatus === 'connecting'}
-                  className="w-full bg-[#201B14] border border-[#322B22] rounded-[6px] px-2.5 py-2 text-[12.5px] text-[#EFE7DA] font-mono focus:border-accent focus:outline-none disabled:opacity-50"
+                  className="field-input font-mono disabled:opacity-50"
                   placeholder="ws://127.0.0.1:3004"
                 />
               </div>
@@ -348,44 +350,45 @@ function ImportExport() {
               {mcpStatus === 'connected' ? (
                 <button
                   onClick={handleDisconnect}
-                  className="bg-transparent border border-[#322B22] text-[#9C9184] hover:text-text-primary rounded-[6px] px-3 py-2 text-[12px] shrink-0 transition-colors"
+                  className="soft-btn settings-btn"
                 >
                   Disconnect
                 </button>
               ) : (
                 <button
                   onClick={handleConnect}
-                  disabled={mcpStatus === 'connecting' || !mcpUrl || !mcpToken}
-                  className="bg-accent text-[#FCEEE6] border-none rounded-[6px] px-3.5 py-2 text-[12.5px] font-medium shrink-0 disabled:opacity-50"
+                  disabled={!inExtension || mcpStatus === 'connecting' || !mcpUrl.trim() || !mcpToken.trim()}
+                  className="add-btn settings-btn"
                 >
                   {mcpStatus === 'connecting' ? 'Connecting...' : 'Connect'}
                 </button>
               )}
             </div>
 
-            <div className="flex items-end gap-2.5 mb-[14px] mt-4">
-              <div className="flex-1">
-                <div className="block text-[10px] font-semibold tracking-[0.07em] uppercase text-[#6E6455] mb-1.5">Pairing Token</div>
+            <div className="mb-4 mt-4 flex flex-wrap items-end gap-3">
+              <div className="min-w-[12rem] flex-1">
+                <label htmlFor="proxy-token" className="block text-[10px] font-semibold tracking-[0.07em] uppercase text-[#6E6455] mb-1.5">Pairing token</label>
                 <div className="flex items-center gap-2">
-                  <div className="flex-1 bg-[#201B14] border border-[#322B22] rounded-[6px] px-2.5 py-2 text-[12.5px] text-[#9C9184] font-mono tracking-[0.05em] overflow-hidden text-ellipsis whitespace-nowrap">
-                    {mcpToken ? "••••••••••••••••" + mcpToken.slice(-4) : "No token"}
-                  </div>
-                  <button onClick={handleCopyToken} title={copied ? "Copied!" : "Copy Token"} className="shrink-0 w-8 h-8 bg-[#201B14] border border-[#322B22] rounded-[6px] text-[#9C9184] hover:text-text-primary flex items-center justify-center transition-colors cursor-pointer">
+                  <input id="proxy-token" type="password" autoComplete="off" spellCheck={false}
+                    className="min-w-0 flex-1 field-input" value={mcpToken} onChange={event => setMcpToken(event.target.value)}
+                    disabled={mcpStatus !== "disconnected"} />
+                  <button onClick={handleCopyToken} aria-label={copied ? "Token copied" : "Copy pairing token"} title={copied ? "Copied!" : "Copy pairing token"} className="soft-btn settings-btn size-[42px] shrink-0 !p-0">
                     {copied ? <Check size={13} className="text-green-500" /> : <Copy size={13} />}
                   </button>
                 </div>
               </div>
-              <button onClick={handleRegenerateToken} className="bg-transparent border border-[#322B22] text-[#9C9184] rounded-[6px] px-3 py-2 text-[12px] shrink-0 hover:text-text-primary transition-colors cursor-pointer">
+              <button onClick={handleRegenerateToken} disabled={mcpStatus === "connecting"} className="soft-btn settings-btn">
                 Regenerate
               </button>
             </div>
 
             <div className="text-[11px] text-[#6E6455] leading-[1.6] mb-4">
-              Set <code>DAGGER_TOKEN</code> to this pairing token when starting the local MCP proxy. Regenerating the token disconnects the current session.
+              Enter the token used by your installed service, or copy this token and rerun <code>scripts/install-user-service.sh</code> to pair the service with this profile.
             </div>
 
+            {!inExtension && <p role="status" className="text-sm">Open Settings from the installed Dagger extension to connect to the disk mirror.</p>}
             {mcpError && (
-              <div className="mt-3 text-[12px] text-red-400 flex items-center gap-1.5">
+              <div role="alert" className="mt-3 text-[12px] text-red-400 flex items-center gap-1.5">
                 <AlertCircle size={14} className="shrink-0" /> {mcpError}
               </div>
             )}
@@ -400,7 +403,7 @@ function ImportExport() {
               ) : (
                 <div className="w-2 h-2 rounded-full bg-[#544C40] shrink-0"></div>
               )}
-              <span>Status: <strong className={mcpStatus === 'connected' ? 'text-[#EFE7DA]' : mcpStatus === 'connecting' ? 'text-[#D9A441]' : 'text-[#9C9184] font-normal'}>{mcpStatus === 'connected' ? 'Connected' : mcpStatus === 'connecting' ? 'Connecting...' : 'Disconnected'}</strong></span>
+              <span role="status" aria-label="Proxy connection">Status: <strong className={mcpStatus === 'connected' ? 'text-[#EFE7DA]' : mcpStatus === 'connecting' ? 'text-[#D9A441]' : 'text-[#9C9184] font-normal'}>{mcpStatus === 'connected' ? 'Connected' : mcpStatus === 'connecting' ? 'Connecting...' : 'Disconnected'}</strong></span>
             </div>
           </div>
 
@@ -429,7 +432,7 @@ function ImportExport() {
             </div>
           )}
         </div>
-      </div>
+      </section>
     </div>
   );
 }
